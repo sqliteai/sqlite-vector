@@ -106,7 +106,7 @@ Run this SQL after loading the SQLite Vector extension. For application code, yo
 -- Create a regular SQLite table.
 CREATE TABLE images (
   id INTEGER PRIMARY KEY,
-  embedding BLOB,
+  embedding BLOB, -- store Float32/UInt8/etc.
   label TEXT
 );
 
@@ -117,7 +117,8 @@ INSERT INTO images (embedding, label) VALUES
   (vector_as_f32('[-1, 0, 0, 0]'), 'bird');
 
 -- Initialize the vector column. The default distance function is L2.
--- Other choices: L1, COSINE, DOT, SQUARED_L2, HAMMING.
+-- To use a different metric, add distance=L1, distance=COSINE, distance=DOT,
+-- distance=SQUARED_L2, or distance=HAMMING to the options.
 SELECT vector_init('images', 'embedding', 'type=FLOAT32,dimension=4');
 
 -- For unit-length embeddings, normalized=1 makes FLOAT32 cosine scans
@@ -128,10 +129,13 @@ SELECT vector_quantize('images', 'embedding');
 -- For TurboQuant, replace the line above with:
 -- SELECT vector_quantize('images', 'embedding', 'qtype=TURBO,qbits=4');
 
--- Optionally preload the quantized vectors in memory.
+-- Optionally preload the quantized vectors in memory (for a 4x/5x speedup).
 SELECT vector_quantize_preload('images', 'embedding');
 
 -- Find the two nearest matches to the query vector.
+-- With the default INT8/UINT8 quantization, distances are computed on the
+-- quantized values (dog is about 179.6 here, not 1.41): use them to rank, not
+-- as raw distances.
 SELECT e.id, e.label, v.distance FROM images AS e
    JOIN vector_quantize_scan('images', 'embedding', vector_as_f32('[1, 0, 0, 0]'), 2) AS v
    ON e.id = v.rowid;
