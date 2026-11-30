@@ -100,46 +100,49 @@ You can download the WebAssembly (WASM) version of SQLite with the SQLite Vector
 
 ## Example Usage
 
+Run this SQL after loading the SQLite Vector extension. For application code, you can also bind a Float32 BLOB instead of calling `vector_as_f32`.
+
 ```sql
--- Create a regular SQLite table
+-- Create a regular SQLite table.
 CREATE TABLE images (
   id INTEGER PRIMARY KEY,
   embedding BLOB, -- store Float32/UInt8/etc.
   label TEXT
 );
 
--- Insert a BLOB vector (Float32, 384 dimensions) using bindings
-INSERT INTO images (embedding, label) VALUES (?, 'cat');
+-- Store vectors with the same number of dimensions.
+INSERT INTO images (embedding, label) VALUES
+  (vector_as_f32('[1, 0, 0, 0]'), 'cat'),
+  (vector_as_f32('[0, 1, 0, 0]'), 'dog'),
+  (vector_as_f32('[-1, 0, 0, 0]'), 'bird');
 
--- Insert a JSON vector (Float32, 384 dimensions)
-INSERT INTO images (embedding, label) VALUES (vector_as_f32('[0.3, 1.0, 0.9, 3.2, 1.4,...]'), 'dog');
+-- Initialize the vector column. The default distance function is L2.
+-- To use a different metric, add distance=L1, distance=COSINE, distance=DOT,
+-- distance=SQUARED_L2, or distance=HAMMING to the options.
+SELECT vector_init('images', 'embedding', 'type=FLOAT32,dimension=4');
 
--- Initialize the vector. By default, the distance function is L2.
--- To use a different metric, specify one of the following options:
--- distance=L1, distance=COSINE, distance=DOT, distance=SQUARED_L2, or distance=HAMMING.
-SELECT vector_init('images', 'embedding', 'type=FLOAT32,dimension=384');
+-- For unit-length embeddings, normalized=1 makes FLOAT32 cosine scans
+-- compute 1 - dot instead of the full cosine, with the same results.
+-- SELECT vector_init('images', 'embedding', 'type=FLOAT32,dimension=4,distance=COSINE,normalized=1');
 
--- If your embeddings are already unit length, say so: FLOAT32 cosine scans then compute
--- 1 - dot instead of the full cosine, with the same results.
--- SELECT vector_init('images', 'embedding', 'type=FLOAT32,dimension=384,distance=COSINE,normalized=1');
-
--- Quantize vector
 SELECT vector_quantize('images', 'embedding');
+-- For TurboQuant, replace the line above with:
+-- SELECT vector_quantize('images', 'embedding', 'qtype=TURBO,qbits=4');
 
--- Or use TurboQuant for compact 2/3/4-bit quantization
-SELECT vector_quantize('images', 'embedding', 'qtype=TURBO,qbits=4');
-
--- Optional preload quantized version in memory (for a 4x/5x speedup) 
+-- Optionally preload the quantized vectors in memory (for a 4x/5x speedup).
 SELECT vector_quantize_preload('images', 'embedding');
 
--- Run a nearest neighbor query on the quantized version (returns top 20 closest vectors)
-SELECT e.id, v.distance FROM images AS e
-   JOIN vector_quantize_scan('images', 'embedding', ?, 20) AS v
+-- Find the two nearest matches to the query vector.
+-- With the default INT8/UINT8 quantization, distances are computed on the
+-- quantized values (dog is about 179.6 here, not 1.41): use them to rank, not
+-- as raw distances.
+SELECT e.id, e.label, v.distance FROM images AS e
+   JOIN vector_quantize_scan('images', 'embedding', vector_as_f32('[1, 0, 0, 0]'), 2) AS v
    ON e.id = v.rowid;
 
--- Streaming mode: omit k to get rows progressively, use SQL to filter and limit
-SELECT e.id, v.distance FROM images AS e
-   JOIN vector_quantize_scan('images', 'embedding', ?) AS v
+-- Streaming mode: omit k, then filter and limit the rows in SQL.
+SELECT e.id, e.label, v.distance FROM images AS e
+   JOIN vector_quantize_scan('images', 'embedding', vector_as_f32('[1, 0, 0, 0]')) AS v
    ON e.id = v.rowid
    WHERE e.label = 'cat'
    LIMIT 10;
