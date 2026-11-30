@@ -1,74 +1,137 @@
-<div align="center">
-  <a href="https://sqlite.ai">
-    <img src="https://www.sqlite.ai/social/logo-ai.png" alt="SQLite AI" height="56">
+<p align="center">
+  <a href="https://astrolle.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/astrolle-logo-light.svg">
+      <img src="docs/assets/astrolle-logo-dark.svg" alt="Astrolle" height="36">
+    </picture>
   </a>
+</p>
 
-  <h1>SQLite-Vector</h1>
-  <p><strong>Production-grade vector search inside SQLite.</strong><br>
-  Exact search, SIMD distance kernels, and SIMD 2/3/4-bit TurboQuant scans — runs anywhere SQLite runs: mobile, browser, edge, server.</p>
+<h1 align="center">Orbit</h1>
 
-  <p>
-    <a href="https://dashboard.sqlitecloud.io/auth/sign-in"><strong>Free managed instance →</strong></a> ·
-    <a href="https://docs.sqlitecloud.io/docs/ai-overview">Docs</a> ·
-    <a href="https://sqlite.ai">Website</a> ·
-    <a href="https://blog.sqlite.ai">Blog</a>
-  </p>
+<p align="center">
+  <strong>Find what is related, right where your data lives.</strong><br>
+  Vector search inside SQLite, on the phone, in the browser, at the edge and on the server.
+</p>
 
-  <p>
-    <sub><strong>Data:</strong>
-    <a href="https://github.com/sqliteai/sqlite-vector">Vector</a> ·
-    <a href="https://github.com/sqliteai/sqlite-sync">Sync</a> ·
-    <a href="https://github.com/sqliteai/sqlite-columnar">Columnar</a> ·
-    <a href="https://github.com/sqliteai/sqlite-js">JS</a>
-    <br>
-    <strong>AI:</strong>
-    <a href="https://github.com/sqliteai/sqlite-ai">AI</a> ·
-    <a href="https://github.com/sqliteai/sqlite-agent">Agent</a> ·
-    <a href="https://github.com/sqliteai/sqlite-memory">Memory</a> ·
-    <a href="https://github.com/sqliteai/sqlite-mcp">MCP</a>
-    </sub>
-  </p>
-</div>
+<p align="center">
+  <a href="https://astrolle.com"><img src="https://img.shields.io/badge/by-Astrolle-FF6A3A?style=flat-square" alt="by Astrolle"></a>
+  <a href="https://github.com/sqliteai/sqlite-vector"><img src="https://img.shields.io/badge/based_on-sqlite--vector_1.2.0-3F5AF3?style=flat-square" alt="based on sqlite-vector 1.2.0"></a>
+  <a href="./LICENSE.md"><img src="https://img.shields.io/badge/license-Apache_2.0-11151C?style=flat-square" alt="Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/runs_on-iOS_·_Android_·_macOS_·_Linux_·_Windows_·_WASM-ffc226?style=flat-square" alt="Platforms">
+</p>
 
-<br>
+<p align="center">
+  <img src="docs/assets/orbit.jpg" alt="Star trails above Earth's night side, photographed from the International Space Station" width="720">
+  <br>
+  <sub>Star trails from the International Space Station, 2012. Photo: <a href="https://commons.wikimedia.org/wiki/File:International_Space_Station_star_trails_-_JSC2012E039800.jpg">NASA/Don Pettit</a>, public domain, via Wikimedia Commons.</sub>
+</p>
 
-> **Building RAG or semantic search?** SQLite-Vector ships as an extension you can drop into any SQLite app. Need it managed with sync and auth? **[SQLite Cloud free tier](https://dashboard.sqlitecloud.io/auth/sign-in)** gives you 512 MB and 20 connections, no credit card.
+<p align="center">
+  <a href="#how-orbit-works"><strong>How it works</strong></a> ·
+  <a href="#installation">Install</a> ·
+  <a href="#benchmark">Benchmark</a> ·
+  <a href="./API.md">API</a> ·
+  <a href="https://astrolle.com">astrolle.com</a>
+</p>
 
 ---
 
-# SQLite Vector
+**Orbit is [SQLite-Vector](https://github.com/sqliteai/sqlite-vector)**, the vector search extension created by [SQLite AI](https://sqlite.ai), adopted and maintained by **Astrolle**. From here on we simply call it Orbit.
 
-**SQLite Vector** is a cross-platform, ultra-efficient SQLite extension that brings vector search capabilities to your embedded database. It works seamlessly on **iOS, Android, Windows, Linux, and macOS**, using just **30MB of memory** by default. With support for **Float32, Float16, BFloat16, Int8, UInt8, 1Bit, and TurboQuant 2/3/4-bit quantization**, plus **highly optimized distance functions**, it's the ideal solution for **Edge AI** applications.
+Orbit stores embeddings in ordinary SQLite tables and finds what is close in meaning, not just in spelling, inside the database your app already uses. No extra server, no index to rebuild, no data leaving the device.
 
-SQLite-Vector includes **TurboQuant**, a compact data-oblivious vector quantizer inspired by the Google Research paper [TurboQuant: Online Vector Quantization with Near-Optimal Distortion Rate](https://arxiv.org/abs/2504.19874). It stores each vector as low-bit scalar codes plus one scale value, then scores directly from SIMD lookup-table kernels without reconstructing full vectors.
+## Why Orbit
 
-## Highlights
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>Everything connected</h3>
+      Vectors live as ordinary <code>BLOB</code> columns next to your clients, requests and tasks. One <code>JOIN</code> brings back the similar rows with all their context.
+    </td>
+    <td width="33%" valign="top">
+      <h3>Ready the moment you are</h3>
+      No preindexing, no hours of HNSW builds. Insert a row and it can be found. Change a vector and nothing needs to be rebuilt.
+    </td>
+    <td width="33%" valign="top">
+      <h3>Your data stays yours</h3>
+      Works offline, on device, in about 30 MB of memory. Privacy is the default, not a setting.
+    </td>
+  </tr>
+</table>
 
-* **No virtual tables required** – store vectors directly as `BLOB`s in ordinary tables
-* **Blazing fast** – optimized C implementation with SIMD acceleration
-* **TurboQuant support** – SIMD 2-, 3-, and 4-bit quantization scans with `qtype=TURBO`
-* **Low memory footprint** – defaults to just 30MB of RAM usage
-* **Zero preindexing needed** – no long preprocessing or index-building phases
-* **Works offline** – perfect for on-device, privacy-preserving AI workloads
-* **Plug-and-play** – drop into existing SQLite workflows with minimal effort
-* **Cross-platform** – works out of the box on all major OSes
+### At a glance
 
+* **No virtual tables required**: store vectors directly as `BLOB`s in ordinary tables
+* **Fast**: optimized C with SIMD acceleration (NEON, SSE2, AVX2, AVX-512, RISC-V Vector)
+* **TurboQuant**: SIMD 2-, 3- and 4-bit quantized scans with `qtype=TURBO`
+* **Low memory footprint**: 30 MB of RAM by default, streamed or preloaded
+* **Zero preindexing**: no long preprocessing or index-building phases
+* **Works offline**: on-device, privacy-preserving AI workloads
+* **Plug and play**: drops into existing SQLite workflows
+* **Cross-platform**: iOS, Android, Windows, Linux, macOS and WASM
 
-## Why Use SQLite-Vector?
+Orbit stores **Float32, Float16, BFloat16, Int8, UInt8 and 1-bit** vectors and scans them with **L2, squared L2, L1, cosine, dot product and Hamming** distances. It includes **TurboQuant**, a compact data-oblivious quantizer inspired by the Google Research paper [TurboQuant: Online Vector Quantization with Near-Optimal Distortion Rate](https://arxiv.org/abs/2504.19874): each vector becomes low-bit codes plus one scale value, scored straight from SIMD lookup tables without rebuilding the full vector.
 
-| Feature                      | SQLite-Vector | Traditional Solutions                      |
-| ---------------------------- | ------------- | ------------------------------------------ |
-| Works with ordinary tables   | ✅             | ❌ (usually require special virtual tables) |
-| Doesn't need preindexing     | ✅             | ❌ (can take hours for large datasets)      |
-| Doesn't need external server | ✅             | ❌ (often needs Redis/FAISS/Weaviate/etc.)  |
-| Memory-efficient             | ✅             | ❌                                          |
-| TurboQuant low-bit scanning  | ✅             | ❌                                          |
-| Easy to use SQL              | ✅             | ❌ (often complex JOINs, subqueries)        |
-| Offline/Edge ready           | ✅             | ❌                                          |
-| Cross-platform               | ✅             | ❌                                          |
+| | Orbit | Traditional vector stores |
+| --- | :---: | --- |
+| Works with ordinary tables | ✅ | ❌ usually special virtual tables |
+| No preindexing | ✅ | ❌ can take hours on large datasets |
+| No external server | ✅ | ❌ Redis, FAISS, Weaviate… |
+| Memory-efficient | ✅ | ❌ |
+| TurboQuant low-bit scanning | ✅ | ❌ |
+| Plain SQL | ✅ | ❌ complex joins and subqueries |
+| Offline and edge ready | ✅ | ❌ |
+| Cross-platform | ✅ | ❌ |
 
-Unlike other vector databases or extensions that require complex setup, SQLite-Vector **just works** with your existing database schema and tools.
+## How Orbit works
 
+Four steps, all in SQL, all inside your database:
+
+```mermaid
+%%{init: {'theme':'base','themeVariables':{'primaryColor':'#FFF1EC','primaryBorderColor':'#FF6A3A','primaryTextColor':'#11151C','lineColor':'#FF6A3A','fontFamily':'Inter, Helvetica, Arial, sans-serif'}}}%%
+flowchart LR
+    A["📝 Your data<br/><sub>text, images, audio</sub>"] --> B["🧠 Embedding model<br/><sub>any provider</sub>"]
+    B --> C["🗄️ BLOB column<br/><sub>ordinary SQLite table</sub>"]
+    C --> D["⚙️ vector_init<br/><sub>type, dimension, distance</sub>"]
+    D --> E["🗜️ vector_quantize<br/><sub>INT8 · UINT8 · 1BIT · TURBO</sub>"]
+    E --> F["⚡ vector_quantize_scan<br/><sub>SIMD, streamed or preloaded</sub>"]
+    Q["🔎 Query vector"] --> F
+    F --> G["✅ Nearest rows<br/><sub>JOIN with your table</sub>"]
+    classDef accent fill:#FF6A3A,stroke:#FF6A3A,color:#ffffff
+    class F,G accent
+```
+
+A query does not leave SQLite. Orbit reads the compact quantized index, ranks it with SIMD kernels and hands back `rowid`s you join with your own table, so the answer arrives with all its context:
+
+```mermaid
+%%{init: {'theme':'base','themeVariables':{'actorBkg':'#FFF1EC','actorBorder':'#FF6A3A','actorTextColor':'#11151C','signalColor':'#11151C','noteBkgColor':'#FFF8E1','noteBorderColor':'#ffc226','fontFamily':'Inter, Helvetica, Arial, sans-serif'}}}%%
+sequenceDiagram
+    participant App as Your app
+    participant SQL as SQLite
+    participant O as Orbit
+    App->>SQL: SELECT … JOIN vector_quantize_scan(…, query, 20)
+    SQL->>O: scan the quantized index
+    Note over O: 30 MB buffer by default<br/>or the whole index preloaded
+    O-->>SQL: top 20 rowids + distances
+    SQL-->>App: rows with labels, owners, dates
+```
+
+The same index can be deployed two ways. **Preloaded** keeps it in memory after `vector_quantize_preload()`; **streamed** walks it through a bounded buffer, which is what a device with less RAM than the index does:
+
+```mermaid
+%%{init: {'theme':'base','themeVariables':{'primaryColor':'#FFF1EC','primaryBorderColor':'#FF6A3A','primaryTextColor':'#11151C','lineColor':'#11151C','fontFamily':'Inter, Helvetica, Arial, sans-serif'}}}%%
+flowchart TB
+    I[("INT8 index<br/>740 MB for 1M × 768")]
+    I -->|vector_quantize_preload| P["🚀 Preloaded<br/>740 MB in RAM · 37.6 ms/query"]
+    I -->|max_memory=30MB| S["🪶 Streamed<br/>30 MB in RAM · 114.4 ms/query"]
+    P --> R["Same results · recall@20 99.5%"]
+    S --> R
+    classDef accent fill:#FF6A3A,stroke:#FF6A3A,color:#ffffff
+    class R accent
+```
+
+**25× less memory for 3× the latency**, with the same answers. Numbers from the [benchmark](#benchmark) below.
 
 ## Installation
 
@@ -96,11 +159,11 @@ Or embed it directly into your application.
 
 ### WASM Version
 
-You can download the WebAssembly (WASM) version of SQLite with the SQLite Vector extension enabled from: https://www.npmjs.com/package/@sqliteai/sqlite-wasm
+You can download the WebAssembly (WASM) build of SQLite with Orbit enabled from: https://www.npmjs.com/package/@sqliteai/sqlite-wasm
 
 ## Example Usage
 
-Run this SQL after loading the SQLite Vector extension. For application code, you can also bind a Float32 BLOB instead of calling `vector_as_f32`.
+Run this SQL after loading Orbit. For application code, you can also bind a Float32 BLOB instead of calling `vector_as_f32`.
 
 ```sql
 -- Create a regular SQLite table.
@@ -341,7 +404,7 @@ SQLiteDatabase db = SQLiteDatabase.openDatabase(config, null, null);
 
 ### Python Package
 
-Python developers can quickly get started using the ready-to-use `sqlite-vector` package available on PyPI:
+Python developers can quickly get started using the ready-to-use `sqliteai-vector` package available on PyPI:
 
 ```bash
 pip install sqliteai-vector
@@ -372,15 +435,15 @@ For a complete example, see the [Flutter example](https://github.com/sqliteai/sq
 
 ## Documentation
 
-Extensive API documentation can be found in the [API page](https://github.com/sqliteai/sqlite-vector/blob/main/API.md).
+Extensive API documentation can be found in the [API page](./API.md).
 
-More information about the quantization process can be found in the [QUANTIZATION document](https://github.com/sqliteai/sqlite-vector/blob/main/QUANTIZATION.md).
+More information about the quantization process can be found in the [QUANTIZATION document](./QUANTIZATION.md).
 
 ## Features
 
 ### Instant Vector Search – No Preindexing Required
 
-Unlike other SQLite vector extensions that rely on complex indexing algorithms such as DiskANN, HNSW, or IVF, which often require **preprocessing steps that can take hours or even days**, `sqlite-vector` works out of the box with your existing data. There’s **no need to preindex your vectors**—you can start performing fast, approximate or exact vector searches **immediately**.
+Unlike other SQLite vector extensions that rely on complex indexing algorithms such as DiskANN, HNSW, or IVF, which often require **preprocessing steps that can take hours or even days**, Orbit works out of the box with your existing data. There’s **no need to preindex your vectors**—you can start performing fast, approximate or exact vector searches **immediately**.
 
 This means:
 
@@ -389,7 +452,7 @@ This means:
 * **Works directly with BLOB columns** in ordinary SQLite tables – no special schema or virtual table required
 * **Ideal for edge and mobile use cases**, where preprocessing large datasets is not practical or possible
 
-By eliminating the need for heavyweight indexing, `sqlite-vector` offers a **simpler, faster, and more developer-friendly** approach to embedding vector search in your applications.
+By eliminating the need for heavyweight indexing, Orbit offers a **simpler, faster, and more developer-friendly** approach to embedding vector search in your applications.
 
 ### Supported Vector Types
 
@@ -455,7 +518,7 @@ In the AI era, embeddings are everywhere – from language models like GPT to vi
 
 ## Perfect for Edge AI
 
-SQLite-Vector is designed with the **Edge AI** use case in mind:
+Orbit is designed with the **Edge AI** use case in mind:
 
 * Runs offline – no internet required
 * Works on mobile devices – iOS/Android friendly
@@ -466,38 +529,31 @@ You can deploy powerful similarity search capabilities right inside your app or 
 
 ---
 
+## Relationship with Astrolle and SQLite AI
+
+- **[SQLite AI](https://sqlite.ai)** created the extension Orbit is built on, [sqliteai/sqlite-vector](https://github.com/sqliteai/sqlite-vector), and keeps maintaining it alongside the rest of its SQLite stack. Release binaries and packages (`sqliteai-vector`, `ai.sqlite:vector`, `sqlite_vector`) are still theirs.
+- **Astrolle** maintains Orbit.
+- Fixes that are not specific to Astrolle go upstream first, so both projects benefit.
+
 ## License
 
-This project is licensed under the [Apache License 2.0](./LICENSE.md).
+Licensed under the [Apache License 2.0](./LICENSE.md). The original extension is the work of SQLite AI and its contributors.
 
 ---
 
-
-## ☁️ Hosted version
-
-Don't want to run it yourself? **[SQLite Cloud](https://sqlite.ai)** is the managed version of SQLite-Vector and the rest of the stack — with sync, backups, auth, edge functions, and multi-region support included.
-
-[**Start free →**](https://dashboard.sqlitecloud.io/auth/sign-in)
-
----
-
-## Part of the SQLite AI stack
-
-SQLite-Vector is one piece of a larger ecosystem that turns SQLite into a runtime for intelligent, distributed data:
-
-**Data layer**
-- [**sqlite-vector**](https://github.com/sqliteai/sqlite-vector) — ANN vector search inside SQLite *(you are here)*
-- [sqlite-sync](https://github.com/sqliteai/sqlite-sync) — Offline-first CRDT sync across devices
-- [sqlite-columnar](https://github.com/sqliteai/sqlite-columnar) — Column-oriented analytics for OLAP queries
-- [sqlite-js](https://github.com/sqliteai/sqlite-js) — Custom SQLite functions written in JavaScript
-
-**AI layer**
-- [sqlite-ai](https://github.com/sqliteai/sqlite-ai) — On-device LLM inference and embeddings
-- [sqlite-agent](https://github.com/sqliteai/sqlite-agent) — Autonomous AI agents running inside SQLite
-- [sqlite-memory](https://github.com/sqliteai/sqlite-memory) — Persistent, searchable memory for agents
-- [sqlite-mcp](https://github.com/sqliteai/sqlite-mcp) — Call MCP tools directly from SQL queries
-
-**Managed platform**
-- [SQLite Cloud](https://sqlite.ai) — Hosted SQLite with sync, auth, edge functions, and analytics. [Free tier →](https://dashboard.sqlitecloud.io/auth/sign-in)
-
-Built by [SQLite AI](https://sqlite.ai). Questions? [Contact us](https://sqlite.ai/support).
+<p align="center">
+  <a href="https://astrolle.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/astrolle-logo-light.svg">
+      <img src="docs/assets/astrolle-logo-dark.svg" alt="Astrolle" height="28">
+    </picture>
+  </a>
+  <br><br>
+  <strong>Organize your company and automate the repetitive.</strong><br>
+  <sub>Less work chasing you. More room to move forward.</sub>
+  <br><br>
+  <a href="mailto:hello@astrolle.com"><strong>Let's talk →</strong></a> ·
+  <a href="https://astrolle.com">astrolle.com</a>
+  <br>
+  <sub>Medellín, COL · Miami, USA</sub>
+</p>
