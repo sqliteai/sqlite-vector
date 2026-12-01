@@ -266,7 +266,7 @@ def recall(conn: sqlite3.Connection, question: str, *, embed: Embed, model: str,
             f"SELECT {_COLUMNS} FROM {TABLE} c WHERE 1 = 1{where} ORDER BY c.ts, c.id", params).fetchall()]
         ranged = [f for f in ranged if fresh(f)]
         if not content_words(topic):
-            return _with_pairs(conn, ranged[:k], model)
+            return _with_pairs(conn, ranged[:k], model, seen)
 
     q = _unit(embed([topic or question])[0])
     by_vector = _vector_search(conn, q, model, conversation, CANDIDATES, since, until)
@@ -287,12 +287,20 @@ def recall(conn: sqlite3.Connection, question: str, *, embed: Embed, model: str,
     for f in chosen:
         f.pop("rrf", None)
         f.pop("lexical", None)
-    return _with_pairs(conn, chosen[:k], model)
+    return _with_pairs(conn, chosen[:k], model, seen)
 
 
-def _with_pairs(conn, found: List[dict], model: str) -> List[dict]:
+def _with_pairs(conn, found: List[dict], model: str, seen: Sequence[str] = ()) -> List[dict]:
+    """
+    Adds each result's `pair`, unless the caller already has it: a pair that is in the window
+    (or is the question) or that came back as a result of its own would enter the prompt twice.
+    """
+    chunks_found = {f["chunk"] for f in found}
     for f in found:
-        f["pair"] = _pair(conn, f, model)
+        pair = _pair(conn, f, model)
+        if pair and (pair["chunk"] in chunks_found or any(pair["chunk"] in s for s in seen)):
+            pair = None
+        f["pair"] = pair
         f.pop("id", None)
     return found
 

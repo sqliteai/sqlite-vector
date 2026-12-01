@@ -58,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - Every compiler warning (`-Wmisleading-indentation`, `-Wsign-compare`, `-Wstringop-overflow`).
+- **A recall's `pair` is dropped when the caller already has it** (it is in the window, is the
+  question, or came back as a result of its own): nothing enters the prompt twice.
 
 ### Removed
 

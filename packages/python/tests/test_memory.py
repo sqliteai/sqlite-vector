@@ -211,10 +211,24 @@ def test_a_date_that_is_the_topic_is_not_a_filter(conn, say):
 def test_each_recall_brings_the_other_half_of_its_exchange(conn, say):
     say("c1", "How should I plan the budget?", role="user")
     say("c1", "Split the budget by supplier and by month.", role="assistant")
-    found = memory.recall(conn, "what did you say about the budget by supplier?", embed=fake_embed,
+    found = memory.recall(conn, "what did you say about the supplier?", embed=fake_embed,
                           model=MODEL, conversation="c1", min_score_with_words=0.0)
-    answer = next(f for f in found if f["role"] == "assistant")
+    assert [f["role"] for f in found] == ["assistant"]
+    answer = found[0]
     assert answer["pair"] == {"role": "user", "chunk": "How should I plan the budget?"}
+
+
+def test_a_pair_the_caller_already_has_is_not_repeated(conn, say):
+    """Nothing enters the prompt twice: not a pair already in the window, nor one that is a result."""
+    say("c1", "How should I plan the budget?", role="user")
+    say("c1", "Split the budget by supplier and by month.", role="assistant")
+    in_window = memory.recall(conn, "what did you say about the budget by supplier?", embed=fake_embed,
+                              model=MODEL, conversation="c1", min_score_with_words=0.0,
+                              window=["How should I plan the budget?"])
+    assert all(f["pair"] is None for f in in_window)
+    both = memory.recall(conn, "budget", embed=fake_embed, model=MODEL, conversation="c1",
+                         min_score_with_words=0.0)
+    assert len(both) == 2 and all(f["pair"] is None for f in both)
 
 
 # ── Full-text index ──────────────────────────────────────────────────────────
