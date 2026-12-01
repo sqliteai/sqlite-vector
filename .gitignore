@@ -52,3 +52,7 @@ pubspec.lock
 .flutter-plugins
 .flutter-plugins-dependencies
 packages/flutter/native_libraries/
+# Python
+__pycache__/
+*.egg-info/
+.pytest_cache/

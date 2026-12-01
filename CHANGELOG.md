@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Added
+
+- **`orbit` for Python, built from this repository.** `packages/python` is now the
+  `astrolle-orbit` package: it compiles the extension from `src/` and ships it inside the
+  wheel (`orbit/lib/`), instead of downloading prebuilt binaries. `orbit.load(conn)` loads it.
+- **`orbit.memory`: conversational memory inside SQLite.** `add` chunks a message (≤ 450
+  characters, structured answers by their summary), embeds it with a function the caller
+  passes (Orbit loads no model) and stores it in `orbit_chunks` with its role, time and model.
+  `recall` finds what was said before: it strips the question's conversational wrapper, skips
+  the recent window, and only returns chunks that are very similar (≥ 0.5) or similar and
+  sharing content words (≥ 0.3) — cosine alone did not separate signal from noise.
+  `forget_conversation` and `missing_sources` (backfill) complete it. No runtime dependencies.
+- **`python -m orbit.eval`: a memory evaluation set** of 102 questions in Spanish, English and
+  Portuguese (same conversation, names and figures, another language, another conversation, by
+  date, changed facts, and questions that must recall nothing). Baseline with
+  paraphrase-multilingual-MiniLM-L12-v2: 57/80 positives, 21/22 negatives clean; 0/10 across
+  conversations, 1/8 by date and 3/6 changed facts are the known gaps.
+- **`packages/python/bench/bench_memory.py`**: search latency at realistic sizes. 20,000 chunks
+  in 50 conversations: ~10 ms median; 100,000 in 200: ~40 ms. Filtering by conversation does
+  not make it faster yet: the scan reads the whole table and filters afterwards.
+- **CI for the Python package** (`orbit-python.yml`): builds the extension, runs the tests and
+  builds the wheel.
+
+### Removed
+
+- The upstream `sqliteai-vector` Python package, its binary downloader and its PyPI workflow.
+
 ## [1.2.0] - 2026-11-01
 
 A read-through of the sources, followed by a security review of all of `src/`, turned up

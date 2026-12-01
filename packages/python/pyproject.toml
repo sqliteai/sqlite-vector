@@ -1,32 +1,29 @@
 [build-system]
-requires = ["setuptools>=77.0.3", "build", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sqliteai-vector"
-dynamic = ["version", "classifiers"]
-description = "Python prebuilt binaries for SQLite Vector extension for all supported platforms and architectures."
-authors = [
-    { name = "SQLite AI Team" }
-]
+name = "astrolle-orbit"
+version = "0.1.0"
+description = "Orbit: vector search and conversational memory inside SQLite."
+authors = [{ name = "Astrolle" }]
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE.md"]
-requires-python = ">=3"
+requires-python = ">=3.9"
+# No runtime dependencies on purpose: the embedding model is passed in by the caller.
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest"]
+eval = ["sentence-transformers"]
 
 [project.urls]
-Homepage = "https://sqlite.ai"
-Documentation = "https://github.com/sqliteai/sqlite-vector/blob/main/API.md"
-Repository = "https://github.com/sqliteai/sqlite-vector"
-Issues = "https://github.com/sqliteai/sqlite-vector/issues"
+Repository = "https://github.com/Astrolle/orbit"
 
 [tool.setuptools]
-packages = {find = {where = ["src"]}}
+packages = { find = { where = ["src"] } }
 include-package-data = true
 
-[tool.setuptools.dynamic]
-version = {attr = "sqlite_vector._version.__version__"}
-
-[tool.bdist_wheel]
-# Force platform-specific wheels
-universal = false
+[tool.setuptools.package-data]
+orbit = ["lib/*"]

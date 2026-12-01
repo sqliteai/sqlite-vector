@@ -1,56 +1,54 @@
+"""
+Builds the Orbit SQLite extension from this repository's C sources and ships it inside the
+wheel (`orbit/lib/`). No prebuilt binaries are downloaded: what you install is what is in `src/`.
+
+Set ORBIT_EXTENSION=/path/to/vector.so to package an already built extension instead of
+running `make` (useful when the C toolchain lives in another build stage).
+"""
 import os
+import shutil
+import subprocess
+from pathlib import Path
+
 from setuptools import setup
 from setuptools.command.bdist_wheel import bdist_wheel
+from setuptools.command.build_py import build_py
+
+ROOT = Path(__file__).resolve().parents[2]
+NAMES = ("vector.so", "vector.dylib", "vector.dll")
 
 
-class PlatformSpecificWheel(bdist_wheel):
-    """Custom bdist_wheel to force platform-specific wheel."""
+def _extension() -> Path:
+    prebuilt = os.environ.get("ORBIT_EXTENSION")
+    if prebuilt:
+        return Path(prebuilt)
+    subprocess.run(["make", "-C", str(ROOT), "extension"], check=True)
+    for name in NAMES:
+        built = ROOT / "dist" / name
+        if built.exists():
+            return built
+    raise RuntimeError(f"make extension did not produce any of {NAMES} in {ROOT / 'dist'}")
+
+
+class BuildWithExtension(build_py):
+    def run(self):
+        super().run()
+        built = _extension()
+        target = Path(self.build_lib) / "orbit" / "lib"
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built, target / built.name)
+
+
+class PlatformWheel(bdist_wheel):
+    """The wheel carries a native library: tag it for this platform, any Python 3."""
 
     def finalize_options(self):
-        bdist_wheel.finalize_options(self)
-        # Force platform-specific wheel
+        super().finalize_options()
         self.root_is_pure = False
 
-        # Set platform name from environment if provided
-        plat_name = os.environ.get("PLAT_NAME")
-        if plat_name:
-            self.plat_name = plat_name
-
     def get_tag(self):
-        # Force platform-specific tags with broader compatibility
-        python_tag, abi_tag, platform_tag = bdist_wheel.get_tag(self)
-
-        # Override platform tag if specified
-        plat_name = os.environ.get("PLAT_NAME")
-        if plat_name:
-            platform_tag = plat_name
-
-        # Use py3 for broader Python compatibility since we have pre-built binaries
-        python_tag = "py3"
-        abi_tag = "none"
-
-        return python_tag, abi_tag, platform_tag
+        _python, _abi, platform = super().get_tag()
+        return "py3", "none", platform
 
 
-def get_platform_classifiers():
-    """Get platform-specific classifiers based on PLAT_NAME environment variable."""
-    classifier_map = {
-        "manylinux2014_x86_64": ["Operating System :: POSIX :: Linux"],
-        "manylinux2014_aarch64": ["Operating System :: POSIX :: Linux"],
-        "win_amd64": ["Operating System :: Microsoft :: Windows"],
-        "macosx_10_9_x86_64": ["Operating System :: MacOS"],
-        "macosx_11_0_arm64": ["Operating System :: MacOS"],
-    }
-
-    plat_name = os.environ.get("PLAT_NAME")
-    if plat_name and plat_name in classifier_map:
-        return ["Programming Language :: Python :: 3", classifier_map[plat_name][0]]
-
-    raise ValueError(f"Unsupported or missing PLAT_NAME: {plat_name}")
-
-
-if __name__ == "__main__":
-    setup(
-        cmdclass={"bdist_wheel": PlatformSpecificWheel},
-        classifiers=get_platform_classifiers(),
-    )
+setup(cmdclass={"build_py": BuildWithExtension, "bdist_wheel": PlatformWheel})
