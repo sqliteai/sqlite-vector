@@ -41,6 +41,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   answer.
 - **`python -m orbit.eval --noise N`** adds filler messages, like a long real conversation, and
   `--min-score`/`--min-score-with-words` to calibrate.
+- **Partitions in `vector_full_scan`.** `vector_init(..., 'partition=<column>')` declares a column a
+  scan can be restricted to: as a 5th argument in top-k mode, or `WHERE v.part = ?` in streaming
+  mode. The scan's own SELECT then reads only that partition (through its index). One conversation
+  of 100,000 chunks in 200: ~45 ms → 0.6–0.9 ms. Quantized scans refuse it explicitly.
+- **`vector_init` options are persisted** in `_sqliteai_vector` (only when they change) and a scan
+  in another connection loads them: `vector_init` is no longer needed per connection. Re-calling it
+  on a registered table returns before the three schema queries it used to run. Invalid persisted
+  rows are refused, not trusted.
+- **`normalized=1` works with `FLOAT16` and `FLOATB16`** (the `1 - dot` shortcut on the existing
+  DOT kernels; the query is normalized in its own format).
+- **`orbit.memory` stores FLOAT16 by default**: half the database (100,000 chunks: 210 → 108 MB),
+  identical recall in `orbit.eval`, and searches restricted to the conversation by partition.
+  Tables holding FLOAT32 vectors keep that format.
+
+### Fixed
+
+- Every compiler warning (`-Wmisleading-indentation`, `-Wsign-compare`, `-Wstringop-overflow`).
 
 ### Removed
 

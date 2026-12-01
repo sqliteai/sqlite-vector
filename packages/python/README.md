@@ -53,6 +53,8 @@ memory.forget_conversation(conn, "chat-1")
   "what did we talk about yesterday?" returns that day; in "what happens on December 15th?" the
   date is the topic, not a filter.
 - Vectors are stored with their `model`: changing models never mixes vector spaces.
+- Vectors are stored in FLOAT16 (half the size, same recall); tables already holding FLOAT32 keep it.
+  A search inside one conversation reads only that conversation's rows (a `partition` of the scan).
 
 ### Measuring
 

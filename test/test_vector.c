@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <math.h>
+#include <stdbool.h>
 #include <unistd.h>
 #include "sqlite3.h"
 #include "sqlite-vector.h"
@@ -1283,6 +1284,184 @@ static void test_malformed_input(sqlite3 *db) {
 
 /* ---------- Main ---------- */
 
+
+/* ---------- Test: partitions ---------- */
+
+static void test_partition(sqlite3 *db) {
+    printf("\n=== Partition ===\n");
+    char sql[1024];
+    char *err = NULL;
+
+    ASSERT(exec_sql(db, "CREATE TABLE tpart (id INTEGER PRIMARY KEY, conv TEXT, v BLOB);") == SQLITE_OK, "partition table created");
+    exec_sql(db, "CREATE INDEX tpart_conv ON tpart(conv);");
+    const char *rows[][2] = {
+        {"a", "[1, 0, 0, 0]"}, {"a", "[0.9, 0.1, 0, 0]"}, {"a", "[0, 1, 0, 0]"},
+        {"b", "[1, 0, 0, 0]"}, {"b", "[0.99, 0.01, 0, 0]"}, {"b", "[0, 0, 1, 0]"},
+    };
+    for (int i = 0; i < 6; ++i) {
+        snprintf(sql, sizeof(sql), "INSERT INTO tpart (conv, v) VALUES ('%s', vector_as_f32('%s'));", rows[i][0], rows[i][1]);
+        exec_sql(db, sql);
+    }
+
+    ASSERT(sqlite3_exec(db, "SELECT vector_init('tpart', 'v', 'type=f32,dimension=4,distance=L2,partition=nope');", NULL, NULL, &err) != SQLITE_OK,
+           "partition column must exist");
+    sqlite3_free(err); err = NULL;
+    ASSERT(sqlite3_exec(db, "SELECT vector_init('tpart', 'v', 'type=f32,dimension=4,distance=L2,partition=x y');", NULL, NULL, &err) != SQLITE_OK,
+           "partition column must be an identifier");
+    sqlite3_free(err); err = NULL;
+    ASSERT(exec_sql(db, "SELECT vector_init('tpart', 'v', 'type=f32,dimension=4,distance=L2,partition=conv');") == SQLITE_OK,
+           "vector_init with partition");
+    ASSERT(sqlite3_exec(db, "SELECT vector_init('tpart', 'v', 'type=f32,dimension=4,distance=L2,partition=id');", NULL, NULL, &err) != SQLITE_OK,
+           "re-init with another partition column is inconsistent");
+    sqlite3_free(err); err = NULL;
+
+    /* streaming, restricted with WHERE part = ? */
+    {
+        scan_result r = {0};
+        ASSERT(sqlite3_exec(db, "SELECT s.id, s.distance FROM vector_full_scan('tpart', 'v', vector_as_f32('[1,0,0,0]')) AS s "
+                                "WHERE s.part = 'a' ORDER BY s.distance;", scan_cb, &r, &err) == SQLITE_OK, "streaming scan with partition runs");
+        if (err) { printf("  err: %s\n", err); sqlite3_free(err); err = NULL; }
+        ASSERT(r.count == 3, "streaming partition returns only its 3 rows");
+        bool only_a = true;
+        for (int i = 0; i < r.count && i < 64; ++i) if (r.ids[i] > 3) only_a = false;
+        ASSERT(only_a, "streaming partition never returns another partition's rows");
+        ASSERT(r.count > 0 && r.ids[0] == 1, "streaming partition nearest first after ORDER BY");
+    }
+
+    /* top-k with the partition as the 5th argument */
+    {
+        scan_result r = {0};
+        ASSERT(sqlite3_exec(db, "SELECT id, distance FROM vector_full_scan('tpart', 'v', vector_as_f32('[1,0,0,0]'), 2, 'b');",
+                            scan_cb, &r, &err) == SQLITE_OK, "top-k scan with partition runs");
+        if (err) { printf("  err: %s\n", err); sqlite3_free(err); err = NULL; }
+        ASSERT(r.count == 2 && r.ids[0] == 4 && r.ids[1] == 5, "top-k partition returns its 2 nearest, sorted");
+    }
+
+    /* the same answer as scanning everything and filtering afterwards */
+    {
+        scan_result inside = {0}, after = {0};
+        sqlite3_exec(db, "SELECT id, distance FROM vector_full_scan('tpart', 'v', vector_as_f32('[0,1,0,0]'), 2, 'a');", scan_cb, &inside, NULL);
+        sqlite3_exec(db, "SELECT s.id, s.distance FROM vector_full_scan('tpart', 'v', vector_as_f32('[0,1,0,0]')) AS s "
+                         "JOIN tpart t ON t.id = s.id WHERE t.conv = 'a' ORDER BY s.distance LIMIT 2;", scan_cb, &after, NULL);
+        bool same = (inside.count == after.count);
+        for (int i = 0; same && i < inside.count; ++i) same = (inside.ids[i] == after.ids[i]) && fabs(inside.distances[i] - after.distances[i]) < 1e-6;
+        ASSERT(same, "partition scan equals full scan filtered afterwards");
+    }
+
+    /* a value that matches nothing is an empty result, not an error */
+    {
+        scan_result r = {0};
+        ASSERT(sqlite3_exec(db, "SELECT id, distance FROM vector_full_scan('tpart', 'v', vector_as_f32('[1,0,0,0]'), 2, 'zzz');",
+                            scan_cb, &r, NULL) == SQLITE_OK && r.count == 0, "unknown partition value returns nothing");
+    }
+
+    /* tables without a partition column refuse the restriction */
+    {
+        const char *vecs[] = {"[1,0,0,0]", "[0,1,0,0]"};
+        setup_table(db, "tnopart", "f32", "L2", 4, vecs, 2);
+        ASSERT(sqlite3_exec(db, "SELECT id FROM vector_full_scan('tnopart', 'v', vector_as_f32('[1,0,0,0]'), 1, 'a');", NULL, NULL, &err) != SQLITE_OK,
+               "partition on a table declared without one is an error");
+        ASSERT(err && strstr(err, "no partition column") != NULL, "error explains how to declare the partition");
+        sqlite3_free(err); err = NULL;
+    }
+
+    /* quantized scans do not support it */
+    {
+        exec_sql(db, "SELECT vector_quantize('tpart', 'v');");
+        ASSERT(sqlite3_exec(db, "SELECT id FROM vector_quantize_scan('tpart', 'v', vector_as_f32('[1,0,0,0]'), 1, 'a');", NULL, NULL, &err) != SQLITE_OK,
+               "partition on a quantized scan is an error");
+        sqlite3_free(err); err = NULL;
+    }
+    ASSERT(open_stmt_count(db) == 0, "partition tests leave no open statements");
+}
+
+/* ---------- Test: options persisted, scans without vector_init ---------- */
+
+static void test_autoload(void) {
+    printf("\n=== Autoload ===\n");
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/sqlite_vector_autoload_%ld.db", (long)getpid());
+    unlink(path);
+    char *errmsg = NULL, *err = NULL;
+    sqlite3 *db = NULL;
+
+    sqlite3_open(path, &db);
+    sqlite3_vector_init(db, &errmsg, NULL);
+    exec_sql(db, "CREATE TABLE tauto (id INTEGER PRIMARY KEY, conv TEXT, v BLOB);");
+    exec_sql(db, "INSERT INTO tauto (conv, v) VALUES ('a', vector_as_f32('[1,0,0,0]')), ('b', vector_as_f32('[0,1,0,0]'));");
+    ASSERT(exec_sql(db, "SELECT vector_init('tauto', 'v', 'type=f32,dimension=4,distance=COSINE,normalized=1,partition=conv');") == SQLITE_OK,
+           "autoload: first vector_init");
+    sqlite3_close(db);
+
+    /* a new connection scans without vector_init */
+    sqlite3_open(path, &db);
+    sqlite3_vector_init(db, &errmsg, NULL);
+    {
+        scan_result r = {0};
+        ASSERT(sqlite3_exec(db, "SELECT id, distance FROM vector_full_scan('tauto', 'v', vector_as_f32('[1,0,0,0]'), 1, 'b');",
+                            scan_cb, &r, &err) == SQLITE_OK, "autoload: scan in a new connection without vector_init");
+        if (err) { printf("  err: %s\n", err); sqlite3_free(err); err = NULL; }
+        ASSERT(r.count == 1 && r.ids[0] == 2, "autoload: persisted partition and distance are used");
+    }
+    /* vector_init with the same options writes nothing */
+    int before = sqlite3_total_changes(db);
+    ASSERT(exec_sql(db, "SELECT vector_init('tauto', 'v', 'type=f32,dimension=4,distance=COSINE,normalized=1,partition=conv');") == SQLITE_OK,
+           "autoload: vector_init after autoload is consistent");
+    ASSERT(sqlite3_total_changes(db) == before, "autoload: unchanged options are not written again");
+    sqlite3_close(db);
+
+    /* persisted metadata is ordinary data: an invalid row is refused, not trusted */
+    sqlite3_open(path, &db);
+    sqlite3_vector_init(db, &errmsg, NULL);
+    exec_sql(db, "UPDATE _sqliteai_vector SET value = 0 WHERE tblname = 'tauto' AND key = 'dimension';");
+    ASSERT(sqlite3_exec(db, "SELECT id FROM vector_full_scan('tauto', 'v', vector_as_f32('[1,0,0,0]'), 1);", NULL, NULL, &err) != SQLITE_OK,
+           "autoload: an invalid persisted dimension is refused");
+    sqlite3_free(err); err = NULL;
+    ASSERT(open_stmt_count(db) == 0, "autoload: no open statements");
+    sqlite3_close(db);
+    unlink(path);
+}
+
+
+/* ---------- Test: normalized cosine shortcut in half precision ---------- */
+
+static void test_normalized_half(sqlite3 *db) {
+    printf("\n=== Normalized cosine, F16/BF16 ===\n");
+    /* unit vectors (and a query that is not: the scan normalizes it) */
+    const char *vecs[] = {
+        "[1, 0, 0, 0]", "[0.6, 0.8, 0, 0]", "[0, 0, 0.8, 0.6]", "[0.5, 0.5, 0.5, 0.5]",
+    };
+    const char *query = "[3, 1, 0, 0]";
+    const char *types[] = {"f16", "bf16"};
+    char sql[1024];
+    for (int t = 0; t < 2; ++t) {
+        char fast[64], full[64];
+        snprintf(fast, sizeof(fast), "tnorm_fast_%s", types[t]);
+        snprintf(full, sizeof(full), "tnorm_full_%s", types[t]);
+        setup_table(db, full, types[t], "COSINE", 4, vecs, 4);
+        /* same rows, initialized with normalized=1 */
+        snprintf(sql, sizeof(sql), "CREATE TABLE \"%s\" (id INTEGER PRIMARY KEY, v BLOB);", fast);
+        exec_sql(db, sql);
+        snprintf(sql, sizeof(sql), "INSERT INTO \"%s\" (id, v) SELECT id, v FROM \"%s\";", fast, full);
+        exec_sql(db, sql);
+        snprintf(sql, sizeof(sql), "SELECT vector_init('%s', 'v', 'type=%s,dimension=4,distance=COSINE,normalized=1');", fast, types[t]);
+        char label[128];
+        snprintf(label, sizeof(label), "%s: vector_init with normalized=1", types[t]);
+        ASSERT(exec_sql(db, sql) == SQLITE_OK, label);
+
+        scan_result a = {0}, b = {0};
+        snprintf(sql, sizeof(sql), "SELECT id, distance FROM vector_full_scan('%s', 'v', vector_as_%s('%s'), 4);", fast, types[t], query);
+        sqlite3_exec(db, sql, scan_cb, &a, NULL);
+        snprintf(sql, sizeof(sql), "SELECT id, distance FROM vector_full_scan('%s', 'v', vector_as_%s('%s'), 4);", full, types[t], query);
+        sqlite3_exec(db, sql, scan_cb, &b, NULL);
+        bool same = (a.count == 4 && b.count == 4);
+        for (int i = 0; same && i < 4; ++i) same = (a.ids[i] == b.ids[i]) && fabs(a.distances[i] - b.distances[i]) < 1e-2;
+        snprintf(label, sizeof(label), "%s: 1 - dot ranks and scores like the full cosine", types[t]);
+        ASSERT(same, label);
+    }
+    ASSERT(open_stmt_count(db) == 0, "normalized half tests leave no open statements");
+}
+
 int main(void) {
     sqlite3 *db;
     int rc = sqlite3_open(":memory:", &db);
@@ -1494,6 +1673,11 @@ int main(void) {
 
     /* 6. malformed input and failure paths */
     test_malformed_input(db);
+
+    /* 7. partitions and options persisted across connections */
+    test_partition(db);
+    test_autoload();
+    test_normalized_half(db);
 
 
     sqlite3_close(db);

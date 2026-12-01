@@ -13,7 +13,6 @@ import sqlite3
 import statistics
 import tempfile
 import time
-from array import array
 from pathlib import Path
 
 from orbit import memory
@@ -38,7 +37,7 @@ def main():
         conn = sqlite3.connect(Path(d) / "bench.db")
         memory.ensure_schema(conn)
         rows = [(i, f"c{i % a.conversations}", "user", "2026-11-30T10:00:00Z", f"chunk {i}",
-                 "bench", array("f", unit(a.dim)).tobytes()) for i in range(a.chunks)]
+                 "bench", memory._pack(unit(a.dim), memory.DEFAULT_TYPE)) for i in range(a.chunks)]
         conn.executemany(f"INSERT INTO {memory.TABLE} (source_id, conversation, role, ts, chunk, model, "
                          "embedding) VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
         conn.commit()
@@ -65,7 +64,8 @@ def main():
         one = timed("c1")
         every = timed(None)
         hybrid = timed("c1", hybrid=True)
-        print(f"{a.chunks} chunks · {a.conversations} conversations · dim {a.dim} · db {size_mb:.1f} MB")
+        print(f"{a.chunks} chunks · {a.conversations} conversations · dim {a.dim} · "
+              f"{memory.DEFAULT_TYPE} · db {size_mb:.1f} MB")
         print(f"  one conversation   median {one[0]:6.2f} ms   p95 {one[1]:6.2f} ms")
         print(f"  all conversations  median {every[0]:6.2f} ms   p95 {every[1]:6.2f} ms")
         print(f"  recall (hybrid)    median {hybrid[0]:6.2f} ms   p95 {hybrid[1]:6.2f} ms")

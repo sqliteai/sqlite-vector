@@ -113,14 +113,24 @@ SQLITE_EXTENSION_INIT1
 #define VECTOR_COLUMN_VECTOR                        1
 #define VECTOR_COLUMN_K                             2
 #define VECTOR_COLUMN_MEMIDX                        3
-#define VECTOR_COLUMN_ROWID                         4
-#define VECTOR_COLUMN_DISTANCE                      5
+#define VECTOR_COLUMN_PART                          4       // partition value (hidden)
+#define VECTOR_COLUMN_ROWID                         5
+#define VECTOR_COLUMN_DISTANCE                      6
+
+// idxNum flags chosen by xBestIndex and read back by xFilter: which hidden columns are
+// bound decides how argv is laid out, so it cannot be inferred from argc alone
+#define VECTOR_IDX_TOPK                             1
+#define VECTOR_IDX_STREAM                           2
+#define VECTOR_IDX_PART                             4
+
+#define MAX_PARTITION_NAME                          64
 
 #define OPTION_KEY_TYPE                             "type"
 #define OPTION_KEY_DIMENSION                        "dimension"
 #define OPTION_KEY_NORMALIZED                       "normalized"
 #define OPTION_KEY_MAXMEMORY                        "max_memory"
 #define OPTION_KEY_DISTANCE                         "distance"
+#define OPTION_KEY_PARTITION                        "partition"
 #define OPTION_KEY_QUANTTYPE                        "qtype"
 #define OPTION_KEY_QUANTBITS                        "qbits"
 #define OPTION_KEY_QUANTSCALE                       "qscale"        // used only in serialize/unserialize
@@ -150,6 +160,8 @@ typedef struct {
     vector_qtype    q_type;                 // quantization type
     int             q_bits;                 // bit width for TurboQuant
     uint64_t        max_memory;             // max memory
+
+    char            partition[MAX_PARTITION_NAME];  // column a scan can be restricted to ("" = none)
 } vector_options;
 
 typedef struct {
@@ -214,6 +226,9 @@ typedef struct {
         preload_index       *preload_ref;   // reference held while data points into it
     } stream;
     
+    // partition value bound in WHERE part = ? (owned copy), NULL when the scan is unrestricted
+    sqlite3_value       *partition;
+
     // NON-STREAMING VT INTERFACE
     int64_t             *rowids;
     double              *distance;
@@ -541,9 +556,8 @@ cleanup:
     return rc;
 }
 
-static int sqlite_unserialize (sqlite3_context *context, table_context *ctx) {
+static int sqlite_unserialize (sqlite3 *db, table_context *ctx) {
     const char *sql = "SELECT key, value FROM _sqliteai_vector WHERE tblname = ? AND colname = ?;";
-    sqlite3 *db = sqlite3_context_db_handle(context);
     sqlite3_stmt *vm = NULL;
     
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
@@ -840,7 +854,7 @@ static void quantize_binary (const float *input, uint8_t *output, int dim, bool 
       }
 
       // quantize
-      memset(output, 0, (dim + 7) / 8);
+      memset(output, 0, (size_t)(dim > 0 ? (dim + 7) / 8 : 0));
       for (int i = 0; i < dim; i++) {
           if (input[i] >= threshold) {
               output[i / 8] |= (1 << (i % 8));
@@ -859,7 +873,7 @@ static void quantize_binary_f16 (const uint16_t *input, uint8_t *output, int dim
         threshold = sum / dim;
     }
 
-    memset(output, 0, (dim + 7) / 8);
+    memset(output, 0, (size_t)(dim > 0 ? (dim + 7) / 8 : 0));
     for (int i = 0; i < dim; i++) {
         if (float16_to_float32(input[i]) >= threshold) {
             output[i / 8] |= (1 << (i % 8));
@@ -878,7 +892,7 @@ static void quantize_binary_bf16 (const uint16_t *input, uint8_t *output, int di
         threshold = sum / dim;
     }
 
-    memset(output, 0, (dim + 7) / 8);
+    memset(output, 0, (size_t)(dim > 0 ? (dim + 7) / 8 : 0));
     for (int i = 0; i < dim; i++) {
         if (bfloat16_to_float32(input[i]) >= threshold) {
             output[i / 8] |= (1 << (i % 8));
@@ -888,7 +902,7 @@ static void quantize_binary_bf16 (const uint16_t *input, uint8_t *output, int di
 
 static void quantize_binary_u8 (const uint8_t *input, uint8_t *output, int dim) {
     // For unsigned 8-bit, threshold at 128 (midpoint)
-    memset(output, 0, (dim + 7) / 8);
+    memset(output, 0, (size_t)(dim > 0 ? (dim + 7) / 8 : 0));
     for (int i = 0; i < dim; i++) {
         if (input[i] >= 128) {
             output[i / 8] |= (1 << (i % 8));
@@ -898,7 +912,7 @@ static void quantize_binary_u8 (const uint8_t *input, uint8_t *output, int dim) 
 
 static void quantize_binary_i8 (const int8_t *input, uint8_t *output, int dim) {
     // For signed 8-bit, threshold at 0 (sign-based)
-    memset(output, 0, (dim + 7) / 8);
+    memset(output, 0, (size_t)(dim > 0 ? (dim + 7) / 8 : 0));
     for (int i = 0; i < dim; i++) {
         if (input[i] >= 0) {
             output[i / 8] |= (1 << (i % 8));
@@ -1474,12 +1488,34 @@ static distance_function_t vector_lookup_distance_function (vector_distance dist
 // For unit-length vectors cosine distance is exactly 1 - dot, so the two norm
 // accumulators - two thirds of the arithmetic in the cosine kernels - drop out of the
 // inner loop. The DOT kernels return the negated dot product, hence the addition.
-static float cosine_normalized_f32 (const void *v1, const void *v2, int n) {
-    distance_function_t dot_fn = dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_F32];
-    float d = 1.0f + dot_fn(v1, v2, n);
+static inline float cosine_from_negated_dot (float negated_dot) {
+    float d = 1.0f + negated_dot;
     if (d < 0.0f) return 0.0f;
     if (d > 2.0f) return 2.0f;
     return d;
+}
+
+static float cosine_normalized_f32 (const void *v1, const void *v2, int n) {
+    return cosine_from_negated_dot(dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_F32](v1, v2, n));
+}
+
+// The same shortcut for half precision: the DOT kernels for F16 and BF16 exist on every
+// backend, and storing unit vectors in 16 bits halves what a scan has to read.
+static float cosine_normalized_f16 (const void *v1, const void *v2, int n) {
+    return cosine_from_negated_dot(dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_F16](v1, v2, n));
+}
+
+static float cosine_normalized_bf16 (const void *v1, const void *v2, int n) {
+    return cosine_from_negated_dot(dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_BF16](v1, v2, n));
+}
+
+static distance_function_t cosine_normalized_for (vector_type type) {
+    switch (type) {
+        case VECTOR_TYPE_F32: return cosine_normalized_f32;
+        case VECTOR_TYPE_F16: return cosine_normalized_f16;
+        case VECTOR_TYPE_BF16: return cosine_normalized_bf16;
+        default: return NULL;
+    }
 }
 
 // The stored vectors are unit length only because the caller said so with normalized=1,
@@ -1491,8 +1527,9 @@ static bool vector_use_normalized_cosine (const table_context *t_ctx, bool quant
     if (quantized) return false;
     if (!t_ctx->options.v_normalized) return false;
     if (t_ctx->options.v_distance != VECTOR_DISTANCE_COSINE) return false;
-    if (t_ctx->options.v_type != VECTOR_TYPE_F32) return false;
-    return (dispatch_distance_table[VECTOR_DISTANCE_DOT][VECTOR_TYPE_F32] != NULL);
+    vector_type type = t_ctx->options.v_type;
+    if (type != VECTOR_TYPE_F32 && type != VECTOR_TYPE_F16 && type != VECTOR_TYPE_BF16) return false;
+    return (dispatch_distance_table[VECTOR_DISTANCE_DOT][type] != NULL);
 }
 
 #if DEBUG_VECTOR_SERIALIZATION
@@ -1696,6 +1733,19 @@ bool vector_keyvalue_callback (sqlite3_context *context, void *xdata, const char
         return true;
     }
 
+    if (KEY_MATCH(OPTION_KEY_PARTITION)) {
+        // an identifier, not SQL: it is spliced into the scan's SELECT (quoted with %w),
+        // so anything but letters, digits and underscores is refused outright
+        size_t n = strlen(buffer);
+        if (n == 0 || n >= MAX_PARTITION_NAME) return context_result_error(context, SQLITE_ERROR, "Invalid partition column: expected a column name of 1 to %d characters", MAX_PARTITION_NAME - 1);
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char ch = (unsigned char)buffer[i];
+            if (!(isalnum(ch) || ch == '_')) return context_result_error(context, SQLITE_ERROR, "Invalid partition column: '%s' must contain only letters, digits and underscores", buffer);
+        }
+        memcpy(options->partition, buffer, n + 1);
+        return true;
+    }
+
     // means ignore unknown keys
     return true;
 }
@@ -1747,6 +1797,9 @@ static char *generate_quant_table_name (const char *table_name, const char *colu
 
 // MARK: - Vector Context and Options -
 
+void vector_options_init (vector_options *options);
+table_context *vector_context_lookup (vector_context *ctx, const char *table_name, const char *column_name);
+
 void *vector_context_create (void) {
     vector_context *ctx = (vector_context *)sqlite3_malloc(sizeof(vector_context));
     if (!ctx) return NULL;
@@ -1781,33 +1834,35 @@ table_context *vector_context_lookup (vector_context *ctx, const char *table_nam
     return NULL;
 }
 
-void vector_context_add (sqlite3_context *context, vector_context *ctx, const char *table_name, const char *column_name, vector_options *options) {
+// Registers a table in this connection's context. Errors go to `err`: it is called both
+// from vector_init (a function, with a sqlite3_context) and from a scan (a virtual table).
+static int vector_context_add_db (sqlite3 *db, vector_context *ctx, const char *table_name, const char *column_name, vector_options *options, char *err, int errlen) {
     // check if there is a free slot
     if (ctx->table_count >= MAX_TABLES) {
-        context_result_error(context, SQLITE_ERROR, "Cannot add table: maximum number of allowed tables reached (%d)", MAX_TABLES);
-        return;
+        sqlite3_snprintf(errlen, err, "Cannot add table: maximum number of allowed tables reached (%d)", MAX_TABLES);
+        return SQLITE_ERROR;
     }
     
     char *t_name = sqlite_strdup(table_name);
     char *c_name = sqlite_strdup(column_name);
     if (!t_name || !c_name) {
-        context_result_error(context, SQLITE_NOMEM, "Out of memory: unable to duplicate table or column name");
+        sqlite3_snprintf(errlen, err, "Out of memory: unable to duplicate table or column name");
         if (t_name) sqlite3_free(t_name);
         if (c_name) sqlite3_free(c_name);
-        return;
+        return SQLITE_NOMEM;
     }
     
     char *prikey = NULL;
-    sqlite3 *db = sqlite3_context_db_handle(context);
     bool is_without_rowid = sqlite_table_is_without_rowid(db, table_name);
     prikey = (is_without_rowid == false) ? sqlite_strdup("rowid") : sqlite_get_int_prikey_column(db, table_name);
 
     // sanity check primary key
     if (!prikey) {
-        (is_without_rowid) ? context_result_error(context, SQLITE_ERROR, "WITHOUT ROWID table '%s' must have exactly one PRIMARY KEY column of type INTEGER", table_name) : context_result_error(context, SQLITE_NOMEM, "Out of memory: unable to duplicate rowid column name");
+        if (is_without_rowid) sqlite3_snprintf(errlen, err, "WITHOUT ROWID table '%s' must have exactly one PRIMARY KEY column of type INTEGER", table_name);
+        else sqlite3_snprintf(errlen, err, "Out of memory: unable to duplicate rowid column name");
         sqlite3_free(t_name);
         sqlite3_free(c_name);
-        return;
+        return is_without_rowid ? SQLITE_ERROR : SQLITE_NOMEM;
     }
     
     int index = ctx->table_count;
@@ -1817,18 +1872,103 @@ void vector_context_add (sqlite3_context *context, vector_context *ctx, const ch
     ctx->tables[index].options = *options;
     ctx->table_count++;
     
-    int rc = sqlite_unserialize(context, &ctx->tables[index]);
+    int rc = sqlite_unserialize(db, &ctx->tables[index]);
     if (rc != SQLITE_OK) {
-        context_result_error(context, rc, "Unable to load vector metadata for '%s.%s'", table_name, column_name);
-        return;
+        sqlite3_snprintf(errlen, err, "Unable to load vector metadata for '%s.%s'", table_name, column_name);
+        return rc;
     }
     if (ctx->tables[index].options.q_type == VECTOR_QUANT_TURBO) {
         int bits = ctx->tables[index].options.q_bits;
         int dim = ctx->tables[index].options.v_dim;
         rc = table_context_ensure_turbo_codebook(&ctx->tables[index], bits, dim);
         if (rc == SQLITE_OK) rc = table_context_ensure_turbo_plan(&ctx->tables[index], dim);
-        if (rc != SQLITE_OK) context_result_error(context, rc, "Unable to initialize TurboQuant cache for '%s.%s'", table_name, column_name);
+        if (rc != SQLITE_OK) {
+            sqlite3_snprintf(errlen, err, "Unable to initialize TurboQuant cache for '%s.%s'", table_name, column_name);
+            return rc;
+        }
     }
+    return SQLITE_OK;
+}
+
+void vector_context_add (sqlite3_context *context, vector_context *ctx, const char *table_name, const char *column_name, vector_options *options) {
+    char err[512] = {0};
+    int rc = vector_context_add_db(sqlite3_context_db_handle(context), ctx, table_name, column_name, options, err, (int)sizeof(err));
+    if (rc != SQLITE_OK) context_result_error(context, rc, "%s", err);
+}
+
+// The column options vector_init was given, as persisted in _sqliteai_vector. True only
+// when the two mandatory ones (type and dimension) are there.
+static bool vector_load_options (sqlite3 *db, const char *table_name, const char *column_name, vector_options *options) {
+    const char *sql = "SELECT key, value FROM _sqliteai_vector WHERE tblname = ? AND colname = ?;";
+    sqlite3_stmt *vm = NULL;
+    bool has_type = false, has_dim = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &vm, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_text(vm, 1, table_name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(vm, 2, column_name, -1, SQLITE_STATIC);
+    while (sqlite3_step(vm) == SQLITE_ROW) {
+        const char *key = (const char *)sqlite3_column_text(vm, 0);
+        if (!key) continue;
+        if (strcmp(key, OPTION_KEY_TYPE) == 0) { options->v_type = (vector_type)sqlite3_column_int(vm, 1); has_type = true; }
+        else if (strcmp(key, OPTION_KEY_DIMENSION) == 0) { options->v_dim = sqlite3_column_int(vm, 1); has_dim = true; }
+        else if (strcmp(key, OPTION_KEY_DISTANCE) == 0) options->v_distance = (vector_distance)sqlite3_column_int(vm, 1);
+        else if (strcmp(key, OPTION_KEY_NORMALIZED) == 0) options->v_normalized = (sqlite3_column_int(vm, 1) != 0);
+        else if (strcmp(key, OPTION_KEY_PARTITION) == 0) {
+            const char *part = (const char *)sqlite3_column_text(vm, 1);
+            size_t n = part ? strlen(part) : 0;
+            if (n < MAX_PARTITION_NAME) memcpy(options->partition, part ? part : "", n + 1);
+        }
+    }
+    sqlite3_finalize(vm);
+    // a persisted row is ordinary writable data: refuse what vector_init would refuse
+    if (has_type && (vector_type_to_size(options->v_type) < 0 || options->v_type == 0)) return false;
+    if (has_dim && (options->v_dim <= 0 || options->v_dim > MAX_VECTOR_DIMENSION)) return false;
+    if (options->v_distance <= 0 || options->v_distance >= VECTOR_DISTANCE_MAX) return false;
+    return has_type && has_dim;
+}
+
+// Persists the options so other connections can scan without calling vector_init. Best
+// effort, and only when something changed: vector_init runs on every new connection and
+// must not turn each of them into a write.
+static void vector_persist_options (sqlite3 *db, const char *table_name, const char *column_name, const vector_options *options) {
+    vector_options stored;
+    vector_options_init(&stored);
+    if (vector_load_options(db, table_name, column_name, &stored) &&
+        stored.v_type == options->v_type && stored.v_dim == options->v_dim &&
+        stored.v_distance == options->v_distance && stored.v_normalized == options->v_normalized &&
+        strcmp(stored.partition, options->partition) == 0) return;
+
+    const char *sql = "REPLACE INTO _sqliteai_vector (tblname, colname, key, value) VALUES (?1, ?2, ?3, ?4);";
+    sqlite3_stmt *vm = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &vm, NULL) != SQLITE_OK) return;
+    const char *keys[] = {OPTION_KEY_TYPE, OPTION_KEY_DIMENSION, OPTION_KEY_DISTANCE, OPTION_KEY_NORMALIZED, OPTION_KEY_PARTITION};
+    for (int i = 0; i < 5; ++i) {
+        sqlite3_bind_text(vm, 1, table_name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(vm, 2, column_name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(vm, 3, keys[i], -1, SQLITE_STATIC);
+        switch (i) {
+            case 0: sqlite3_bind_int(vm, 4, (int)options->v_type); break;
+            case 1: sqlite3_bind_int(vm, 4, options->v_dim); break;
+            case 2: sqlite3_bind_int(vm, 4, (int)options->v_distance); break;
+            case 3: sqlite3_bind_int(vm, 4, options->v_normalized ? 1 : 0); break;
+            case 4: sqlite3_bind_text(vm, 4, options->partition, -1, SQLITE_STATIC); break;
+        }
+        if (sqlite3_step(vm) != SQLITE_DONE) break;
+        sqlite3_reset(vm);
+    }
+    sqlite3_finalize(vm);
+}
+
+// A scan on a table this connection never initialized: register it from the persisted
+// options. SQLITE_OK with *out NULL means there was nothing persisted (not an error).
+static int vector_context_autoload (sqlite3 *db, vector_context *ctx, const char *table_name, const char *column_name, table_context **out, char *err, int errlen) {
+    *out = NULL;
+    vector_options options;
+    vector_options_init(&options);
+    if (!vector_load_options(db, table_name, column_name, &options)) return SQLITE_OK;
+    if (!sqlite_table_exists(db, table_name) || !sqlite_column_exists(db, table_name, column_name)) return SQLITE_OK;
+    int rc = vector_context_add_db(db, ctx, table_name, column_name, &options, err, errlen);
+    if (rc == SQLITE_OK) *out = vector_context_lookup(ctx, table_name, column_name);
+    return rc;
 }
 
 void vector_options_init (vector_options *options) {
@@ -2128,7 +2268,7 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
         VECTOR_PRINT((void *)data, qprint, dim);
         #endif
         
-        data += (qtype == VECTOR_QUANT_TURBO) ? turbo_bytes_for_dim(dim, q_bits) : ((qtype == VECTOR_QUANT_1BIT) ? ((dim + 7) / 8) : (dim * sizeof(uint8_t)));
+        data += (qtype == VECTOR_QUANT_TURBO) ? turbo_bytes_for_dim(dim, q_bits) : ((qtype == VECTOR_QUANT_1BIT) ? (size_t)((dim + 7) / 8) : (size_t)dim * sizeof(uint8_t));
         max_rowid = rowid;
         ++n_processed;
         ++tot_processed;
@@ -2715,12 +2855,22 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
         c->stream.preload_ref = NULL;
     }
     memset(&c->stream, 0, sizeof(c->stream));
-
-    if (argc != 3 && argc != 4) {
-        return sqlite_vtab_set_error(&vtab->base, "%s expects 3 or 4 arguments, but %d were provided", fname, argc);
+    if (c->partition) {
+        sqlite3_value_free(c->partition);
+        c->partition = NULL;
     }
 
-    bool is_streaming = (argc == 3);
+    // idxNum says which hidden columns xBestIndex bound; 0 comes from builds that predate
+    // the flags, where argc alone decided (3 = streaming, 4 = top-k)
+    bool has_topk = (idxNum == 0) ? (argc == 4) : ((idxNum & VECTOR_IDX_TOPK) != 0);
+    bool has_part = (idxNum & VECTOR_IDX_PART) != 0;
+    int expected_argc = 3 + (has_topk ? 1 : 0) + (has_part ? 1 : 0);
+    if (argc != expected_argc) {
+        return sqlite_vtab_set_error(&vtab->base, "%s expects %d arguments, but %d were provided", fname, expected_argc, argc);
+    }
+    int part_index = has_topk ? 4 : 3;
+
+    bool is_streaming = !has_topk;
     bool is_quantized = quantized;
     c->is_streaming = is_streaming;
     c->is_quantized = is_quantized;
@@ -2739,7 +2889,7 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
                     return sqlite_vtab_set_error(&vtab->base, "%s: argument %d must be of type TEXT or BLOB (got %s)", fname, (i+1), sqlite_type_name(actual_type));
                 break;
             case 3:
-                if (actual_type != SQLITE_INTEGER)
+                if (has_topk && actual_type != SQLITE_INTEGER)
                     return sqlite_vtab_set_error(&vtab->base, "%s: argument %d must be of type INTEGER (got %s)", fname, (i+1), sqlite_type_name(actual_type));
                 break;
         }
@@ -2750,7 +2900,25 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
     const char *column_name = (const char *)sqlite3_value_text(argv[1]);
     table_context *t_ctx = vector_context_lookup(vtab->ctx, table_name, column_name);
     if (!t_ctx) {
+        // not initialized in this connection: if vector_init ran once on this database its
+        // options were persisted, and the scan can register the table on its own
+        char err[256] = {0};
+        int arc = vector_context_autoload(vtab->db, vtab->ctx, table_name, column_name, &t_ctx, err, (int)sizeof(err));
+        if (arc != SQLITE_OK) return sqlite_vtab_set_error(&vtab->base, "%s: %s", fname, err);
+    }
+    if (!t_ctx) {
         return sqlite_vtab_set_error(&vtab->base, "%s: unable to retrieve context", fname);
+    }
+
+    if (has_part) {
+        if (quantized) {
+            return sqlite_vtab_set_error(&vtab->base, "%s: a partition can only restrict vector_full_scan, not a quantized scan", fname);
+        }
+        if (t_ctx->options.partition[0] == 0) {
+            return sqlite_vtab_set_error(&vtab->base, "%s: '%s.%s' has no partition column: declare it with partition=<column> in vector_init", fname, table_name, column_name);
+        }
+        c->partition = sqlite3_value_dup(argv[part_index]);
+        if (!c->partition) return SQLITE_NOMEM;
     }
     
     const void *vector = NULL;
@@ -2789,16 +2957,36 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
     // once per scan costs one pass over a single vector
     if (vector_use_normalized_cosine(t_ctx, quantized)) {
         int dim = t_ctx->options.v_dim;
-        float *qn = (float *)sqlite_memdup(vector, vsize);
+        vector_type vt = t_ctx->options.v_type;
+        void *qn = sqlite_memdup(vector, vsize);
         if (!qn) {
             if (vector_allocated) sqlite3_free((void *)vector);
             return SQLITE_NOMEM;
         }
-        double norm_sq = 0.0;
-        for (int i = 0; i < dim; ++i) norm_sq += (double)qn[i] * (double)qn[i];
-        if (norm_sq > 0.0) {
-            float inv = (float)(1.0 / sqrt(norm_sq));
-            for (int i = 0; i < dim; ++i) qn[i] *= inv;
+        if (vt == VECTOR_TYPE_F32) {
+            float *q = (float *)qn;
+            double norm_sq = 0.0;
+            for (int i = 0; i < dim; ++i) norm_sq += (double)q[i] * (double)q[i];
+            if (norm_sq > 0.0) {
+                float inv = (float)(1.0 / sqrt(norm_sq));
+                for (int i = 0; i < dim; ++i) q[i] *= inv;
+            }
+        } else {
+            // half precision: normalize in float and store back in the column's format
+            uint16_t *q = (uint16_t *)qn;
+            bool is_f16 = (vt == VECTOR_TYPE_F16);
+            double norm_sq = 0.0;
+            for (int i = 0; i < dim; ++i) {
+                double x = is_f16 ? float16_to_float32(q[i]) : bfloat16_to_float32(q[i]);
+                norm_sq += x * x;
+            }
+            if (norm_sq > 0.0) {
+                double inv = 1.0 / sqrt(norm_sq);
+                for (int i = 0; i < dim; ++i) {
+                    float x = (float)((is_f16 ? float16_to_float32(q[i]) : bfloat16_to_float32(q[i])) * inv);
+                    q[i] = is_f16 ? float32_to_float16(x) : float32_to_bfloat16(x);
+                }
+            }
         }
         if (vector_allocated) sqlite3_free((void *)vector);
         vector = qn;
@@ -2872,7 +3060,7 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
 
 static int vFullScanConnect (sqlite3 *db, void *pAux, int argc, const char *const *argv, sqlite3_vtab **ppVtab, char **pzErr) {
     // https://www.sqlite.org/vtab.html#table_valued_functions
-    int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(tbl hidden, vector hidden, k hidden, memidx hidden, id, distance);");
+    int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(tbl hidden, vector hidden, k hidden, memidx hidden, part hidden, id, distance);");
     if (rc != SQLITE_OK) return rc;
     
     vFullScan *vtab = (vFullScan *)sqlite3_malloc(sizeof(vFullScan));
@@ -2893,56 +3081,63 @@ static int vFullScanDisconnect (sqlite3_vtab *pVtab) {
 }
 
 static int vFullScanBestIndex (sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo) {
-    // With positional args to the table-valued function:
-    //   3 args: f('tbl','col',vector)      → columns 0,1,2 constrained (streaming)
-    //   4 args: f('tbl','col',vector,k)    → columns 0,1,2,3 constrained (top-k)
-    // Column 2 (K) always receives the vector blob (positional arg 2).
-    // Column 3 (MEMIDX) receives the actual k integer only with 4 args.
-    // So top-k mode is determined by whether MEMIDX is constrained, not K.
-    bool has_topk = false;
+    // Positional args to the table-valued function bind the hidden columns in order:
+    //   f('tbl','col',vector)              → columns 0,1,2           (streaming)
+    //   f('tbl','col',vector,k)            → columns 0,1,2,3         (top-k)
+    //   f('tbl','col',vector,k,partition)  → columns 0,1,2,3,4       (top-k in one partition)
+    // and WHERE s.part = ? binds column 4 without k (streaming in one partition).
+    // Column 2 (K) always receives the vector blob; column 3 (MEMIDX) the k integer.
+    // argvIndex has to be contiguous, so it is assigned in column order over the columns
+    // actually bound, and idxNum records which ones were, for xFilter to lay argv out.
+    int slot[VECTOR_COLUMN_PART + 1];
+    for (int i = 0; i <= VECTOR_COLUMN_PART; ++i) slot[i] = -1;
+    bool required_unusable = false;
 
     const struct sqlite3_index_constraint *pConstraint = pIdxInfo->aConstraint;
-    for(int i=0; i<pIdxInfo->nConstraint; i++, pConstraint++){
-        if( pConstraint->usable == 0 ) continue;
-        if( pConstraint->op != SQLITE_INDEX_CONSTRAINT_EQ ) continue;
-        switch( pConstraint->iColumn ){
-            case VECTOR_COLUMN_IDX:
-                pIdxInfo->aConstraintUsage[i].argvIndex = 1;
-                pIdxInfo->aConstraintUsage[i].omit = 1;
-                break;
-            case VECTOR_COLUMN_VECTOR:
-                pIdxInfo->aConstraintUsage[i].argvIndex = 2;
-                pIdxInfo->aConstraintUsage[i].omit = 1;
-                break;
-            case VECTOR_COLUMN_K:
-                pIdxInfo->aConstraintUsage[i].argvIndex = 3;
-                pIdxInfo->aConstraintUsage[i].omit = 1;
-                break;
-            case VECTOR_COLUMN_MEMIDX:
-                has_topk = true;
-                pIdxInfo->aConstraintUsage[i].argvIndex = 4;
-                pIdxInfo->aConstraintUsage[i].omit = 1;
-                break;
+    for (int i = 0; i < pIdxInfo->nConstraint; i++, pConstraint++) {
+        if (pConstraint->op != SQLITE_INDEX_CONSTRAINT_EQ) continue;
+        int col = pConstraint->iColumn;
+        if (col < VECTOR_COLUMN_IDX || col > VECTOR_COLUMN_PART) continue;
+        if (pConstraint->usable == 0) {
+            if (col <= VECTOR_COLUMN_K) required_unusable = true;
+            continue;
         }
+        if (slot[col] < 0) slot[col] = i;
+    }
+    // a join order where the function's own arguments are not available yet is not a
+    // plan, it is an error waiting in xFilter: ask SQLite for another one
+    if (required_unusable && (slot[VECTOR_COLUMN_IDX] < 0 || slot[VECTOR_COLUMN_VECTOR] < 0 || slot[VECTOR_COLUMN_K] < 0)) {
+        return SQLITE_CONSTRAINT;
     }
 
+    int argv_index = 0;
+    for (int col = VECTOR_COLUMN_IDX; col <= VECTOR_COLUMN_PART; ++col) {
+        if (slot[col] < 0) continue;
+        pIdxInfo->aConstraintUsage[slot[col]].argvIndex = ++argv_index;
+        pIdxInfo->aConstraintUsage[slot[col]].omit = 1;
+    }
+
+    bool has_topk = (slot[VECTOR_COLUMN_MEMIDX] >= 0);
+    bool has_part = (slot[VECTOR_COLUMN_PART] >= 0);
+
     if (has_topk) {
-        // top-k mode: 4 positional args, argv[3] has the k integer
-        pIdxInfo->estimatedCost = (double)1;
+        // top-k mode: argv[3] has the k integer
+        pIdxInfo->estimatedCost = has_part ? 0.5 : 1.0;
         pIdxInfo->estimatedRows = 100;
-        pIdxInfo->idxNum = 1;
-        
+        pIdxInfo->idxNum = VECTOR_IDX_TOPK;
+
         // rows are emitted in ascending distance order, so that is the only ORDER BY we
         // may claim: telling SQLite otherwise makes it drop a sorter we do not replace
         pIdxInfo->orderByConsumed = (pIdxInfo->nOrderBy == 1 &&
                                      pIdxInfo->aOrderBy[0].iColumn == VECTOR_COLUMN_DISTANCE &&
                                      pIdxInfo->aOrderBy[0].desc == 0);
     } else {
-        // streaming mode: 3 positional args, no sorting guaranteed
-        pIdxInfo->estimatedCost = 1e8;
-        pIdxInfo->estimatedRows = 100000;
-        pIdxInfo->idxNum = 2;
+        // streaming mode: no sorting guaranteed; a partition reads only its own rows
+        pIdxInfo->estimatedCost = has_part ? 1e6 : 1e8;
+        pIdxInfo->estimatedRows = has_part ? 1000 : 100000;
+        pIdxInfo->idxNum = VECTOR_IDX_STREAM;
     }
+    if (has_part) pIdxInfo->idxNum |= VECTOR_IDX_PART;
 
     return SQLITE_OK;
 }
@@ -2965,6 +3160,7 @@ static int vFullScanCursorClose (sqlite3_vtab_cursor *cur){
     if (c->stream.turbo_norm_lut) sqlite3_free(c->stream.turbo_norm_lut);
     if (c->stream.vm) sqlite3_finalize(c->stream.vm);
     preload_index_release(c->stream.preload_ref);
+    if (c->partition) sqlite3_value_free(c->partition);
     sqlite3_free(c);
     return SQLITE_OK;
 }
@@ -3253,12 +3449,19 @@ static int vFullScanRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1
     const char *table_name = c->table->t_name;
     int dimension = c->table->options.v_dim;
     
-    char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\";", pk_name, col_name, table_name);
+    // with a partition, the indexed WHERE reads only that partition's rows
+    char *sql = (c->partition)
+        ? sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\" WHERE \"%w\" = ?1;", pk_name, col_name, table_name, c->table->options.partition)
+        : sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\";", pk_name, col_name, table_name);
     if (!sql) return SQLITE_NOMEM;
     
     sqlite3_stmt *vm = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto cleanup;
+    if (c->partition) {
+        rc = sqlite3_bind_value(vm, 1, c->partition);
+        if (rc != SQLITE_OK) goto cleanup;
+    }
     
     // compute distance function
     vector_distance vd = c->table->options.v_distance;
@@ -3269,7 +3472,7 @@ static int vFullScanRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1
         rc = sqlite_vtab_set_error(c->base.pVtab, "Distance '%s' is not supported for vector type '%s'", vector_distance_to_name(vd), vector_type_to_name(vt));
         goto cleanup;
     }
-    if (vector_use_normalized_cosine(c->table, false)) distance_fn = cosine_normalized_f32;
+    if (vector_use_normalized_cosine(c->table, false)) distance_fn = cosine_normalized_for(c->table->options.v_type);
     int dist_size = (vt == VECTOR_TYPE_BIT) ? ((dimension + 7) / 8) : dimension;
 
     size_t expected_bytes = vector_bytes_for_dim(vt, dimension);
@@ -3307,7 +3510,7 @@ static int vQuantRunMemory(vFullScanCursor *c, const preload_index *idx, uint8_t
     const int counter = idx->counter;
     const uint8_t *data = idx->data;
     const size_t rowid_size = sizeof(int64_t);
-    const size_t vector_size = (qtype == VECTOR_QUANT_1BIT) ? ((dim + 7) / 8) : (dim * sizeof(uint8_t));
+    const size_t vector_size = (qtype == VECTOR_QUANT_1BIT) ? (size_t)((dim + 7) / 8) : (size_t)dim * sizeof(uint8_t);
     const size_t total_stride = rowid_size + vector_size;
 
     // the preloaded index is built from an ordinary writable table, so never trust its
@@ -3493,7 +3696,7 @@ static int vQuantRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
     // quantize target vector
     int dimension = c->table->options.v_dim;
     vector_qtype qtype = c->table->options.q_type;
-    size_t alloc_size = (qtype == VECTOR_QUANT_1BIT) ? ((dimension + 7) / 8) : (dimension * sizeof(int8_t));
+    size_t alloc_size = (qtype == VECTOR_QUANT_1BIT) ? (size_t)((dimension + 7) / 8) : (size_t)dimension * sizeof(int8_t);
     uint8_t *v = (uint8_t *)sqlite3_malloc64(alloc_size);
     if (!v) return SQLITE_NOMEM;
     
@@ -3544,7 +3747,7 @@ static int vQuantRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
     
     // precompute constants
     const size_t rowid_size = sizeof(int64_t);
-    const size_t vector_size = (qtype == VECTOR_QUANT_1BIT) ? ((dimension + 7) / 8) : (dimension * sizeof(uint8_t));
+    const size_t vector_size = (qtype == VECTOR_QUANT_1BIT) ? (size_t)((dimension + 7) / 8) : (size_t)dimension * sizeof(uint8_t);
     const size_t total_stride = rowid_size + vector_size;
     
     // compute distance function
@@ -3625,7 +3828,9 @@ static int vStreamScanCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1
     c->stream.vsize = v1size;
     c->stream.vdim = dimension;
     
-    char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\";", pk_name, col_name, table_name);
+    char *sql = (c->partition)
+        ? sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\" WHERE \"%w\" = ?1;", pk_name, col_name, table_name, c->table->options.partition)
+        : sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\";", pk_name, col_name, table_name);
     if (!sql) {
         sqlite3_free(v);
         c->stream.vector = NULL;
@@ -3635,6 +3840,10 @@ static int vStreamScanCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1
     sqlite3_stmt *vm = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto cleanup;
+    if (c->partition) {
+        rc = sqlite3_bind_value(vm, 1, c->partition);
+        if (rc != SQLITE_OK) goto cleanup;
+    }
     
     // compute distance function
     vector_distance vd = c->table->options.v_distance;
@@ -3645,7 +3854,7 @@ static int vStreamScanCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1
         rc = sqlite_vtab_set_error(c->base.pVtab, "Distance '%s' is not supported for vector type '%s'", vector_distance_to_name(vd), vector_type_to_name(vt));
         goto cleanup;
     }
-    if (vector_use_normalized_cosine(c->table, false)) distance_fn = cosine_normalized_f32;
+    if (vector_use_normalized_cosine(c->table, false)) distance_fn = cosine_normalized_for(c->table->options.v_type);
 
     c->stream.distance_fn = distance_fn;
     c->stream.vm = vm;
@@ -3750,7 +3959,7 @@ static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
     // quantize input vector
     int dimension = c->table->options.v_dim;
     vector_qtype qtype = c->table->options.q_type;
-    size_t alloc_size = (qtype == VECTOR_QUANT_1BIT) ? ((dimension + 7) / 8) : (dimension * sizeof(int8_t));
+    size_t alloc_size = (qtype == VECTOR_QUANT_1BIT) ? (size_t)((dimension + 7) / 8) : (size_t)dimension * sizeof(int8_t);
     uint8_t *v = (uint8_t *)sqlite3_malloc64(alloc_size);
     if (!v) return SQLITE_NOMEM;
     
@@ -3896,9 +4105,6 @@ static void vector_init (sqlite3_context *context, int argc, sqlite3_value **arg
     const char *column_name = (const char *)sqlite3_value_text(argv[1]);
     const char *arg_options = (const char *)sqlite3_value_text(argv[2]);
     
-    // sanity check table and column
-    if (sqlite_sanity_check(context, table_name, column_name) == false) return;
-    
     // parse options
     vector_options options = vector_options_create();
     bool rc = parse_keyvalue_string(context, arg_options, vector_keyvalue_callback, &options);
@@ -3920,7 +4126,8 @@ static void vector_init (sqlite3_context *context, int argc, sqlite3_value **arg
         return;
     }
     
-    // check if table is already loaded
+    // already registered in this connection (or autoloaded by a scan): check consistency
+    // and return before the table checks, which cost three pragma queries per call
     vector_context *v_ctx = (vector_context *)sqlite3_user_data(context);
     table_context *t_ctx = vector_context_lookup(v_ctx, table_name, column_name);
     if (t_ctx) {
@@ -3939,12 +4146,29 @@ static void vector_init (sqlite3_context *context, int argc, sqlite3_value **arg
             context_result_error(context, SQLITE_ERROR, "Inconsistent normalization flag for '%s.%s': existing=%s, provided=%s", table_name, column_name, t_ctx->options.v_normalized ? "true" : "false", options.v_normalized ? "true" : "false");
             return;
         }
+
+        if (strcmp(options.partition, t_ctx->options.partition) != 0) {
+            context_result_error(context, SQLITE_ERROR, "Inconsistent partition column for '%s.%s': existing='%s', provided='%s'", table_name, column_name, t_ctx->options.partition, options.partition);
+            return;
+        }
         
         // no need to add a new entry
         return;
     }
+
+    // sanity check table and column
+    if (sqlite_sanity_check(context, table_name, column_name) == false) return;
+
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    if (options.partition[0] && !sqlite_column_exists(db, table_name, options.partition)) {
+        context_result_error(context, SQLITE_ERROR, "Partition column '%s' does not exist in table '%s'", options.partition, table_name);
+        return;
+    }
     
     vector_context_add(context, v_ctx, table_name, column_name, &options);
+    if (vector_context_lookup(v_ctx, table_name, column_name)) {
+        vector_persist_options(db, table_name, column_name, &options);
+    }
 }
 
 static void vector_version (sqlite3_context *context, int argc, sqlite3_value **argv) {

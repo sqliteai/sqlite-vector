@@ -186,10 +186,14 @@ static inline float bfloat16_distance_l2_impl_cpu (const void *v1, const void *v
         float d0f = x0 - y0, d1f = x1 - y1, d2f = x2 - y2, d3f = x3 - y3;
         
         // If any difference is NaN, ignore that lane (treat contribution as 0)
-        if (isinf(d0f)) return INFINITY; if (!isnan(d0f)) LASSQ_UPDATE(fabs((double)d0f));
-        if (isinf(d1f)) return INFINITY; if (!isnan(d1f)) LASSQ_UPDATE(fabs((double)d1f));
-        if (isinf(d2f)) return INFINITY; if (!isnan(d2f)) LASSQ_UPDATE(fabs((double)d2f));
-        if (isinf(d3f)) return INFINITY; if (!isnan(d3f)) LASSQ_UPDATE(fabs((double)d3f));
+        if (isinf(d0f)) return INFINITY;
+        if (!isnan(d0f)) LASSQ_UPDATE(fabs((double)d0f));
+        if (isinf(d1f)) return INFINITY;
+        if (!isnan(d1f)) LASSQ_UPDATE(fabs((double)d1f));
+        if (isinf(d2f)) return INFINITY;
+        if (!isnan(d2f)) LASSQ_UPDATE(fabs((double)d2f));
+        if (isinf(d3f)) return INFINITY;
+        if (!isnan(d3f)) LASSQ_UPDATE(fabs((double)d3f));
     }
     
     for (; i < n; ++i) {

@@ -81,7 +81,9 @@ SELECT vector_turboquant_backend();
 
 **Description:**
 Initializes the vector extension for a given table and column. This is **mandatory** before performing any vector search or quantization.
-`vector_init` must be called in every database connection that needs to perform vector operations.
+The options are persisted in `_sqliteai_vector` (only when they change), so other connections can run
+`vector_full_scan` without calling `vector_init` again: the scan loads them. Calling it again in a
+connection where the table is already registered only checks consistency, without querying the schema.
 
 The target table must have a **`rowid`** (an integer primary key, either explicit or implicit).
 If the table was created using `WITHOUT ROWID`, it must have **exactly one primary key column of type `INTEGER`**.
@@ -118,7 +120,11 @@ This ensures that each vector can be uniquely identified and efficiently referen
   inner loop; the query vector is normalized once per scan, so the reported distances are
   unchanged. It is an assertion, not a request: if the stored vectors are *not* unit
   length the distances will be wrong. Quantized scans ignore it, because the quantized
-  index holds scaled integers whose norm is not 1. Default `0`.
+  index holds scaled integers whose norm is not 1. Works with `FLOAT32`, `FLOAT16` and
+  `FLOATB16`. Default `0`.
+* `partition`: A column of the same table (letters, digits and `_`) that a `vector_full_scan`
+  can be restricted to (see below). The scan then reads only that partition's rows, through an
+  index on the column if there is one, instead of the whole table. Not supported by quantized scans.
 
 **Example:**
 
@@ -127,6 +133,9 @@ SELECT vector_init('documents', 'embedding', 'dimension=384,type=FLOAT32,distanc
 
 -- embeddings already normalized by the model: faster cosine, same results
 SELECT vector_init('documents', 'embedding', 'dimension=384,type=FLOAT32,distance=cosine,normalized=1');
+
+-- searches usually stay inside one conversation: let the scan read only its rows
+SELECT vector_init('messages', 'embedding', 'dimension=384,type=FLOAT16,distance=cosine,normalized=1,partition=conversation');
 ```
 
 ---
@@ -257,7 +266,7 @@ INSERT INTO compressed_vectors(embedding) VALUES(vector_as_u8(X'010203'));
 
 ---
 
-## 🔍 `vector_full_scan(table, column, vector [, k])`
+## 🔍 `vector_full_scan(table, column, vector [, k [, partition]])`
 
 **Returns:** `Virtual Table (rowid, distance)`
 
@@ -271,6 +280,9 @@ Since this interface only returns rowid and distance, if you need to access addi
 * `column` (TEXT): Column containing vectors.
 * `vector` (BLOB or JSON): The query vector.
 * `k` (INTEGER, optional): Number of nearest neighbors to return. When provided, the module collects the top-k results sorted by distance. When omitted, the module operates in **streaming mode** — rows are returned progressively as they are scanned, enabling standard SQL clauses such as `WHERE` and `LIMIT` to control filtering and result count.
+* `partition` (optional): Only rows whose `partition` column (declared in `vector_init`) equals this
+  value are scanned. In streaming mode, restrict with the hidden column instead: `WHERE v.part = ?`.
+  Measured with 100,000 rows in 200 partitions: one partition in 0.6–0.9 ms instead of ~45 ms.
 
 **Examples:**
 
@@ -285,6 +297,19 @@ FROM vector_full_scan('documents', 'embedding', vector_as_f32('[0.1, 0.2, 0.3]')
 SELECT rowid, distance
 FROM vector_full_scan('documents', 'embedding', vector_as_f32('[0.1, 0.2, 0.3]'))
 LIMIT 5;
+```
+
+```sql
+-- Top-k inside one partition (partition=conv in vector_init)
+SELECT rowid, distance
+FROM vector_full_scan('messages', 'embedding', vector_as_f32('[0.1, 0.2, 0.3]'), 5, 'chat-42');
+
+-- Streaming inside one partition, with more filters applied by SQL
+SELECT m.id, v.distance
+FROM vector_full_scan('messages', 'embedding', vector_as_f32('[0.1, 0.2, 0.3]')) AS v
+    JOIN messages m ON m.id = v.rowid
+WHERE v.part = 'chat-42' AND m.role = 'user'
+ORDER BY v.distance LIMIT 5;
 ```
 
 ```sql

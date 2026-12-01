@@ -228,6 +228,31 @@ def test_chunks_stored_before_the_index_existed_get_indexed(conn, say):
     assert len(rows) == 1
 
 
+# ── Storage format ───────────────────────────────────────────────────────────
+
+
+def test_new_tables_store_half_precision(conn, say):
+    """FLOAT16 halves the database with the same recall (measured with orbit.eval)."""
+    say("c1", "The budget for the supplier is 3,000")
+    size = conn.execute(f"SELECT length(embedding) FROM {memory.TABLE}").fetchone()[0]
+    assert size == 2 * len(WORDS)
+
+
+def test_a_table_with_float32_vectors_keeps_working(conn):
+    """Chunks stored before FLOAT16 was the default keep their format: nothing to migrate."""
+    import struct
+    memory.ensure_schema(conn)
+    v = memory._unit(fake_embed(["The budget for the supplier is 3,000"])[0])
+    conn.execute(f"INSERT INTO {memory.TABLE} (source_id, conversation, role, ts, chunk, model, embedding) "
+                 "VALUES (1, 'c1', 'user', '2026-11-30T10:00:00Z', 'The budget for the supplier is 3,000', ?, ?)",
+                 (MODEL, struct.pack(f"<{len(v)}f", *v)))
+    memory.add(conn, source_id=2, conversation="c1", text="Tomorrow there will be rain",
+               embed=fake_embed, model=MODEL)
+    sizes = {r[0] for r in conn.execute(f"SELECT length(embedding) FROM {memory.TABLE}")}
+    assert sizes == {4 * len(WORDS)}
+    assert "budget" in memory.search(conn, "budget", embed=fake_embed, model=MODEL)[0]["chunk"]
+
+
 # ── Forgetting ───────────────────────────────────────────────────────────────
 
 
