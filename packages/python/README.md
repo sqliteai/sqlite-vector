@@ -56,11 +56,30 @@ memory.forget_conversation(conn, "chat-1")
 - Vectors are stored in FLOAT16 (half the size, same recall); tables already holding FLOAT32 keep it.
   A search inside one conversation reads only that conversation's rows (a `partition` of the scan).
 
+### Facts about the person
+
+`orbit.facts` keeps what is true about the person ("their boss is Laura", "allergic to peanuts"), for
+every conversation. The caller passes its model as a function; Orbit only calls it when a message
+could state a fact:
+
+```python
+from orbit import facts
+
+llm = lambda system, user: my_llm.complete(system, user)   # returns the JSON text
+facts.learn(conn, "My boss is Laura Méndez", llm=llm, embed=embed, model="my-model",
+            source_id=42, conversation="chat-1", ts="2026-11-30T10:00:00Z")
+facts.recall(conn, "what's my boss's name?", embed=embed, model="my-model")   # any conversation
+facts.forget(conn, "my boss", embed=embed, model="my-model")                  # and where it came from
+```
+
+A newer value replaces an older one when both are about the same thing ("al final, La Terraza").
+
 ### Measuring
 
 ```bash
 pip install sentence-transformers
 python -m orbit.eval --show                        # memory evaluation set (es/en/pt)
+python -m orbit.eval --facts                       # …learning facts with a real model (OPENAI_API_KEY)
 python bench/bench_memory.py                       # search latency at realistic sizes
 PYTHONPATH=src python -m pytest tests              # after `make extension`
 ```

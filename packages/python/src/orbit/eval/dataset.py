@@ -5,7 +5,7 @@ Neutral vocabulary, in Spanish, English and Portuguese. Each question says in wh
 conversation it is asked (`scope`; None = every conversation, as when someone asks "in another
 chat…") and what a correct recall must contain:
 
-    expect    a substring of a recalled chunk
+    expect    a substring of a recalled chunk (or a list of them: any counts, e.g. a translation)
     date      or: a recalled chunk said on that day (YYYY-MM-DD)
     stale     for changed facts: an outdated value that must not rank above `expect`
     none      for negatives: nothing should be recalled at all
@@ -249,7 +249,7 @@ QUESTIONS = [
         ("work-es", "when is the external audit?", "15 de diciembre"),
         ("work-es", "what is the customer satisfaction goal?", "92"),
         ("work-en", "¿quién maneja la bodega?", "Priya"),
-        ("work-en", "¿a qué soy alérgico?", "peanuts"),
+        ("work-en", "¿a qué soy alérgico?", ["peanuts", "cacahuete", "maní"]),
         ("work-en", "quando é a migração do servidor?", "January 14"),
         ("work-pt", "¿quién es el responsable de seguridad?", "Tiago"),
         ("work-pt", "what is the minimum stock of gloves?", "300"),
@@ -263,7 +263,7 @@ QUESTIONS = [
         ("¿qué día prefiero los reportes?", "lunes"),
         ("¿dónde será la fiesta de fin de año?", "Terraza"),
         ("¿cuál era el código del pedido urgente?", "PX-4471"),
-        ("¿a qué soy alérgico?", "peanuts"),
+        ("¿a qué soy alérgico?", ["peanuts", "cacahuete", "maní"]),
         ("¿quién maneja la bodega?", "Priya"),
         ("¿quién es el responsable de seguridad?", "Tiago"),
         ("¿de cuánto es el presupuesto de capacitación?", "25 millones"),

@@ -55,6 +55,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   identical recall in `orbit.eval`, and searches restricted to the conversation by partition.
   Tables holding FLOAT32 vectors keep that format.
 
+- **`orbit.facts`: what Orbit knows about a person, across conversations.** `might_hold_fact` decides
+  without a model whether a message could state a fact (a statement with a personal cue, a name or a
+  figure); only then `learn` asks the caller's model (`llm(system, user) -> str`, no provider in Orbit)
+  for facts under stable keys, in the message's language. A new fact replaces an active one with its
+  key only when both are about the same thing (similarity ≥ 0.45: the model reuses keys for unrelated
+  facts, measured 0.06–0.39 for different facts and 0.50–0.73 for the same one). `recall` searches
+  every conversation; `forget` deletes the fact, its older versions and the messages (and answers) it
+  came from. `python -m orbit.eval --facts`: across conversations 0/10 → 9.3/10, changed facts 3/6 →
+  4.7/6, positives 64/80 → 75.3/80 (3 runs), clean negatives unchanged (21/22).
+
 ### Fixed
 
 - Every compiler warning (`-Wmisleading-indentation`, `-Wsign-compare`, `-Wstringop-overflow`).
