@@ -28,6 +28,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   not make it faster yet: the scan reads the whole table and filters afterwards.
 - **CI for the Python package** (`orbit-python.yml`): builds the extension, runs the tests and
   builds the wheel.
+- **Hybrid recall.** An FTS5 index (`orbit_chunks_fts`, kept in sync by triggers, rebuilt for
+  chunks stored before it) is fused with the vector ranking by reciprocal rank fusion. A chunk
+  passes with similarity ≥ 0.6 on its own (was 0.5) or ≥ 0.3 with a full-text match. With 300
+  filler messages per conversation, positives go from 54/80 to 63/80 and clean negatives from
+  18/22 to 20/22; with none, 57→64/80 and 21/22.
+- **Dates in words** (`orbit.dates`, es/en/pt): today, yesterday, last week, a weekday, "el martes
+  25", "November 25th", "no dia 24"… become a range in the caller's timezone (`recall(now=…)`).
+  They filter only questions about the conversation ("what did we talk about…"); otherwise a
+  relative date leaves the topic and an absolute one stays in it. By-date recall: 1/8 → 8/8.
+- **Pairs.** Each recalled chunk carries `pair`: the answer to a question, or the question of an
+  answer.
+- **`python -m orbit.eval --noise N`** adds filler messages, like a long real conversation, and
+  `--min-score`/`--min-score-with-words` to calibrate.
 
 ### Removed
 

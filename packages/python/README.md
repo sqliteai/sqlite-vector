@@ -35,16 +35,23 @@ memory.add(conn, source_id=42, conversation="chat-1", role="user",
            ts="2026-11-30T10:00:00Z", text="My boss is Laura Méndez", embed=embed, model="my-model")
 
 memory.recall(conn, "what is my boss's name?", embed=embed, model="my-model",
-              conversation="chat-1", window=recent_messages)
-# [{'source_id': 42, 'conversation': 'chat-1', 'role': 'user', 'ts': '…', 'chunk': '…', 'score': 0.61}]
+              conversation="chat-1", window=recent_messages, now=datetime.now(ZoneInfo(tz)))
+# [{'source_id': 42, 'conversation': 'chat-1', 'role': 'user', 'ts': '…', 'chunk': '…',
+#   'score': 0.61, 'pair': {'role': 'assistant', 'chunk': '…'}}]
 
 memory.forget_conversation(conn, "chat-1")
 ```
 
 - One database per person keeps people apart: nothing crosses files.
-- `recall` drops the question's conversational wrapper ("what did I tell you about…"), skips what
-  is already in `window`, and only returns chunks that are very similar, or similar and sharing
-  content words with the question (cosine alone does not separate signal from noise).
+- `recall` is hybrid: vectors find what is said differently, full text (FTS5) finds names, codes
+  and figures a long conversation pushes out of the vector top; both are fused (reciprocal rank
+  fusion). A chunk comes back when it is very similar (≥ 0.6), or similar (≥ 0.3) and matched by
+  full text: cosine alone does not separate signal from noise.
+- It drops the question's wrapper ("what did I tell you about…") and skips what is already in
+  `window`. Each result carries `pair`, the other half of its exchange.
+- With `now` (timezone-aware), dates said in words are read by code (`orbit.dates`, es/en/pt):
+  "what did we talk about yesterday?" returns that day; in "what happens on December 15th?" the
+  date is the topic, not a filter.
 - Vectors are stored with their `model`: changing models never mixes vector spaces.
 
 ### Measuring

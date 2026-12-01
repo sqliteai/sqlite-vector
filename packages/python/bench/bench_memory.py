@@ -48,21 +48,27 @@ def main():
         embed = lambda texts: [queries[embed.i % len(queries)]]  # noqa: E731
         embed.i = 0
 
-        def timed(conversation):
+        def timed(conversation, hybrid=False):
             times = []
             for i in range(a.runs):
                 embed.i = i
                 t = time.perf_counter()
-                memory.search(conn, "q", embed=embed, model="bench", conversation=conversation, k=4)
+                if hybrid:  # vectors + full text + pairs; "chunk" matches every row (worst case)
+                    memory.recall(conn, f"chunk {i}", embed=embed, model="bench", conversation=conversation,
+                                  min_score_with_words=-1)
+                else:
+                    memory.search(conn, "q", embed=embed, model="bench", conversation=conversation, k=4)
                 times.append((time.perf_counter() - t) * 1000)
             times.sort()
             return statistics.median(times), times[int(len(times) * 0.95) - 1]
 
         one = timed("c1")
         every = timed(None)
+        hybrid = timed("c1", hybrid=True)
         print(f"{a.chunks} chunks · {a.conversations} conversations · dim {a.dim} · db {size_mb:.1f} MB")
         print(f"  one conversation   median {one[0]:6.2f} ms   p95 {one[1]:6.2f} ms")
         print(f"  all conversations  median {every[0]:6.2f} ms   p95 {every[1]:6.2f} ms")
+        print(f"  recall (hybrid)    median {hybrid[0]:6.2f} ms   p95 {hybrid[1]:6.2f} ms")
 
 
 if __name__ == "__main__":

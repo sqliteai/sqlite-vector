@@ -14,6 +14,11 @@ chat…") and what a correct recall must contain:
 it must keep those numbers until something deliberately improves them.
 """
 
+from datetime import datetime, timezone
+
+#: "Now" for every question: relative dates ("el martes 25", "the 26th") are read from here.
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
 # ── Conversations: id → [(role, text, timestamp)] ─────────────────────────────
 
 BASELINE_CONVERSATION = [
@@ -133,6 +138,36 @@ CONVERSATIONS = {
         ("assistant", "Lo tendré en cuenta."),
     ]),
 }
+
+# ── Noise: what a long, real conversation looks like around the facts ─────────
+
+_NOISE = {
+    "es": (["Revisé", "Actualicé", "Organicé", "Comenté", "Preparé", "Ordené"],
+           ["el tablero", "la agenda", "los pendientes", "la carpeta compartida", "el informe semanal",
+            "las notas de la reunión", "el calendario", "los correos", "la lista de compras", "el archivo"],
+           ["con el equipo", "esta mañana", "antes del almuerzo", "por la tarde", "con calma", "otra vez"]),
+    "en": (["I reviewed", "I updated", "I sorted", "I discussed", "I prepared", "I cleaned up"],
+           ["the board", "the agenda", "the to-do list", "the shared folder", "the weekly report",
+            "the meeting notes", "the calendar", "the inbox", "the shopping list", "the file"],
+           ["with the team", "this morning", "before lunch", "in the afternoon", "calmly", "again"]),
+    "pt": (["Revisei", "Atualizei", "Organizei", "Comentei", "Preparei", "Arrumei"],
+           ["o quadro", "a agenda", "as pendências", "a pasta compartilhada", "o relatório semanal",
+            "as notas da reunião", "o calendário", "os e-mails", "a lista de compras", "o arquivo"],
+           ["com a equipe", "hoje cedo", "antes do almoço", "à tarde", "com calma", "de novo"]),
+}
+_NOISE_LANG = {"baseline": "es", "work-es": "es", "work-en": "en", "work-pt": "pt", "personal": "es"}
+
+
+def noise(conversation, n):
+    """`n` filler messages for a conversation, deterministic, dated before every fact (Nov 1–20)."""
+    verbs, things, tails = _NOISE[_NOISE_LANG.get(conversation, "es")]
+    out = []
+    for i in range(n):
+        line = f"{verbs[i % len(verbs)]} {things[(i // len(verbs)) % len(things)]} {tails[(i // 7) % len(tails)]}."
+        day = 1 + (i % 20)
+        out.append(("user", line, f"2026-11-{day:02d}T{8 + i % 10:02d}:{i % 60:02d}:00Z"))
+    return out
+
 
 # ── Questions ────────────────────────────────────────────────────────────────
 

@@ -1,33 +1,44 @@
 """
-Conversational memory inside SQLite: store what was said, find it again by similarity.
+Conversational memory inside SQLite: store what was said, find it again.
 
 Everything lives in the caller's database (one file per person keeps people apart), in the
-`orbit_chunks` table. The caller passes:
+`orbit_chunks` table and its full-text index `orbit_chunks_fts` (FTS5, kept in sync by
+triggers). The caller passes:
 
     embed(texts: list[str]) -> list of vectors     # any model; Orbit normalizes them
     model: str                                      # stored with each vector, so a model
                                                     # change never mixes spaces
 
-Search is exact (`vector_full_scan`, streaming, so filters run in the same SQL). A chunk enters
-a recall when it is very similar, or reasonably similar AND shares content words with the
-question: measured in Aimee, cosine alone did not separate signal from noise.
+Recall is hybrid. Vectors (`vector_full_scan`) find what is said differently; full text finds
+names, codes and figures that a long conversation pushes out of the vector top. Both rankings
+are fused (reciprocal rank fusion), and a chunk only comes back when it is very similar, or
+similar enough AND matched by full text: cosine alone does not separate signal from noise
+(measured with `python -m orbit.eval`). Dates said in words ("yesterday", "el martes 25") are
+turned into a time range by code (`orbit.dates`).
 """
 import math
 import sqlite3
 from array import array
-from typing import Callable, Iterable, List, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 import orbit
-from orbit.text import chunks, content_words, readable_text, strip_wrapper
+from orbit import dates
+from orbit.text import asks_what_was_said, chunks, content_words, readable_text, strip_wrapper
 
 Embed = Callable[[List[str]], Sequence[Sequence[float]]]
 
 TABLE = "orbit_chunks"
+FTS = f"{TABLE}_fts"
 
-#: Similarity that lets a chunk in on its own.
-MIN_SCORE = 0.5
-#: Similarity that lets a chunk in when it shares content words with the question.
+#: Similarity that lets a chunk in on its own, without any full-text match.
+MIN_SCORE = 0.6
+#: Similarity that lets a chunk in when full text also matched it.
 MIN_SCORE_WITH_WORDS = 0.3
+#: How many candidates each ranking contributes before fusing.
+CANDIDATES = 20
+#: Reciprocal rank fusion constant (the usual 60).
+RRF_K = 60
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
@@ -37,7 +48,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             source_id INTEGER NOT NULL,     -- the caller's id for the message
             conversation TEXT NOT NULL,
             role TEXT,                      -- who said it
-            ts TEXT,                        -- when (ISO 8601)
+            ts TEXT,                        -- when (ISO 8601, UTC)
             chunk TEXT NOT NULL,
             model TEXT NOT NULL,
             embedding BLOB NOT NULL         -- FLOAT32, unit length
@@ -45,6 +56,15 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     """)
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_conversation ON {TABLE}(conversation)")
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_source ON {TABLE}(source_id)")
+    had_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (FTS,)).fetchone()
+    conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS {FTS} USING fts5("
+                 f"chunk, content='{TABLE}', content_rowid='id', tokenize='unicode61 remove_diacritics 2')")
+    conn.execute(f"CREATE TRIGGER IF NOT EXISTS {TABLE}_ai AFTER INSERT ON {TABLE} BEGIN "
+                 f"INSERT INTO {FTS}(rowid, chunk) VALUES (new.id, new.chunk); END")
+    conn.execute(f"CREATE TRIGGER IF NOT EXISTS {TABLE}_ad AFTER DELETE ON {TABLE} BEGIN "
+                 f"INSERT INTO {FTS}({FTS}, rowid, chunk) VALUES ('delete', old.id, old.chunk); END")
+    if not had_fts:  # chunks stored before the index existed
+        conn.execute(f"INSERT INTO {FTS}({FTS}) VALUES ('rebuild')")
 
 
 def _unit(vector: Iterable[float]) -> array:
@@ -64,6 +84,38 @@ def _prepare(conn: sqlite3.Connection, dimension: int) -> None:
                  (TABLE, f"type=FLOAT32,dimension={dimension},distance=COSINE,normalized=1"))
 
 
+def _utc(moment: Optional[datetime]) -> Optional[str]:
+    """Comparable with stored `ts` strings ("2026-11-30T10:00:00Z", with or without fraction)."""
+    if moment is None:
+        return None
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _filters(model, conversation, since, until, exclude_sources, alias="c"):
+    sql, params = f" AND {alias}.model = ?", [model]
+    if conversation:
+        sql += f" AND {alias}.conversation = ?"
+        params.append(conversation)
+    if since:
+        sql += f" AND {alias}.ts >= ?"
+        params.append(since)
+    if until:
+        sql += f" AND {alias}.ts < ?"
+        params.append(until)
+    if exclude_sources:
+        sql += f" AND {alias}.source_id NOT IN ({','.join('?' * len(exclude_sources))})"
+        params.extend(exclude_sources)
+    return sql, params
+
+
+_COLUMNS = "c.id, c.source_id, c.conversation, c.role, c.ts, c.chunk"
+
+
+def _row(r, score) -> dict:
+    return {"id": r[0], "source_id": r[1], "conversation": r[2], "role": r[3], "ts": r[4],
+            "chunk": r[5], "score": float(score)}
+
+
 def add(conn: sqlite3.Connection, *, source_id: int, conversation: str, text: str,
         embed: Embed, model: str, role: Optional[str] = None, ts: Optional[str] = None) -> int:
     """Chunks `text`, embeds it and stores it. Returns how many chunks went in."""
@@ -81,64 +133,140 @@ def add(conn: sqlite3.Connection, *, source_id: int, conversation: str, text: st
     return len(parts)
 
 
+def _vector_search(conn, q: array, model, conversation, k, since=None, until=None, exclude_sources=()):
+    _prepare(conn, len(q))
+    where, params = _filters(model, conversation, since, until, exclude_sources)
+    sql = (f"SELECT {_COLUMNS}, 1 - s.distance FROM vector_full_scan('{TABLE}', 'embedding', ?) AS s "
+           f"JOIN {TABLE} c ON c.id = s.rowid WHERE 1 = 1{where} ORDER BY s.distance LIMIT ?")
+    return [_row(r, r[6]) for r in conn.execute(sql, [q.tobytes(), *params, k]).fetchall()]
+
+
+def _text_search(conn, topic: str, q: array, model, conversation, k, since=None, until=None,
+                 exclude_sources=()):
+    """Full-text candidates (any content word, by prefix), each with its cosine to `q`."""
+    words = sorted(content_words(topic))
+    if not words:
+        return []
+    ensure_schema(conn)
+    match = " OR ".join(f'"{w}"*' for w in words)
+    where, params = _filters(model, conversation, since, until, exclude_sources)
+    sql = (f"SELECT {_COLUMNS}, c.embedding FROM {FTS} f JOIN {TABLE} c ON c.id = f.rowid "
+           f"WHERE {FTS} MATCH ?{where} ORDER BY bm25({FTS}) LIMIT ?")
+    out = []
+    for r in conn.execute(sql, [match, *params, k]).fetchall():
+        v = array("f")
+        v.frombytes(r[6])
+        out.append(_row(r, sum(a * b for a, b in zip(q, v)) if len(v) == len(q) else 0.0))
+    return out
+
+
 def search(conn: sqlite3.Connection, query: str, *, embed: Embed, model: str,
            conversation: Optional[str] = None, k: int = 4,
            exclude_sources: Sequence[int] = ()) -> List[dict]:
     """
-    The `k` chunks most similar to `query`, from one conversation or (without it) from all
-    of them. No threshold here: `recall` applies it.
+    The `k` chunks most similar to `query` by vectors alone, from one conversation or (without
+    it) from all of them. No threshold and no full text: `recall` is the hybrid one.
     """
     q = _unit(embed([query])[0])
-    _prepare(conn, len(q))
-    sql = (f"SELECT c.source_id, c.conversation, c.role, c.ts, c.chunk, 1 - s.distance "
-           f"FROM vector_full_scan('{TABLE}', 'embedding', ?) AS s "
-           f"JOIN {TABLE} c ON c.id = s.rowid WHERE c.model = ?")
-    params: list = [q.tobytes(), model]
-    if conversation:
-        sql += " AND c.conversation = ?"
-        params.append(conversation)
-    if exclude_sources:
-        sql += f" AND c.source_id NOT IN ({','.join('?' * len(exclude_sources))})"
-        params.extend(exclude_sources)
-    sql += " ORDER BY s.distance LIMIT ?"
-    params.append(k)
-    return [{"source_id": r[0], "conversation": r[1], "role": r[2], "ts": r[3],
-             "chunk": r[4], "score": float(r[5])}
-            for r in conn.execute(sql, params).fetchall()]
+    found = _vector_search(conn, q, model, conversation, k, exclude_sources=exclude_sources)
+    for f in found:
+        f.pop("id")
+    return found
 
 
-def passes(found: dict, query: str, min_score: float = MIN_SCORE,
-           min_score_with_words: float = MIN_SCORE_WITH_WORDS) -> bool:
-    """Very similar, or similar enough and sharing content words with the question."""
-    if found["score"] >= min_score:
-        return True
-    return (found["score"] >= min_score_with_words
-            and bool(content_words(query) & content_words(found["chunk"])))
+def _pair(conn, found: dict, model: str) -> Optional[dict]:
+    """The other half of the exchange: the answer to a question, the question of an answer."""
+    if found["role"] not in ("user", "assistant"):
+        return None
+    after = found["role"] == "user"
+    row = conn.execute(
+        f"SELECT role, chunk FROM {TABLE} WHERE conversation = ? AND model = ? AND role != ? "
+        f"AND source_id {'>' if after else '<'} ? ORDER BY source_id {'ASC' if after else 'DESC'}, "
+        f"id {'ASC' if after else 'DESC'} LIMIT 1",
+        (found["conversation"], model, found["role"], found["source_id"])).fetchone()
+    return {"role": row[0], "chunk": row[1]} if row else None
 
 
 def recall(conn: sqlite3.Connection, question: str, *, embed: Embed, model: str,
-           conversation: Optional[str] = None, window: Sequence[str] = (),
-           k: int = 4) -> List[dict]:
+           conversation: Optional[str] = None, window: Sequence[str] = (), k: int = 4,
+           now: Optional[datetime] = None, min_score: float = MIN_SCORE,
+           min_score_with_words: float = MIN_SCORE_WITH_WORDS) -> List[dict]:
     """
-    What was said before that answers `question`: the question loses its conversational
-    wrapper, chunks already in `window` (the recent messages the caller sends anyway) and
-    the question itself are left out, and only chunks that `pass` come back.
+    What was said before that answers `question`.
+
+    - The question loses its conversational wrapper ("what did I tell you about…").
+    - With `now` (timezone-aware), a date in a question about the conversation ("what did we
+      talk about yesterday?") becomes a time range; if nothing else is asked, that day's chunks
+      come back in order. In any other question a relative date ("tomorrow") leaves the topic
+      and an absolute one ("December 15th") stays in it: it is what is being asked about.
+    - Vector and full-text candidates are fused; a chunk comes back when its similarity reaches
+      `min_score`, or `min_score_with_words` with a full-text match.
+    - Chunks already in `window` (the recent messages the caller sends anyway) and the question
+      itself are left out. Each result carries `pair`: the other half of its exchange.
+
     `conversation=None` searches every conversation in this database.
     """
     if not question or not table_exists(conn):
         return []
     topic = strip_wrapper(question)
-    found = search(conn, topic, embed=embed, model=model, conversation=conversation,
-                   k=k + len(window) + 1)
+    since = until = None
+    if now is not None:
+        found_range = dates.find_range(topic, now)
+        if found_range:
+            start, end, rest, relative = found_range
+            if asks_what_was_said(question):
+                since, until, topic = _utc(start), _utc(end), rest
+            elif relative:
+                topic = rest
     seen = [readable_text(t) for t in [*window, question] if t]
-    return [f for f in found
-            if passes(f, topic) and not any(f["chunk"] in s for s in seen)][:k]
+
+    def fresh(f):
+        return not any(f["chunk"] in s for s in seen)
+
+    ranged = None
+    if since:
+        ensure_schema(conn)
+        where, params = _filters(model, conversation, since, until, ())
+        ranged = [_row(r, 1.0) for r in conn.execute(
+            f"SELECT {_COLUMNS} FROM {TABLE} c WHERE 1 = 1{where} ORDER BY c.ts, c.id", params).fetchall()]
+        ranged = [f for f in ranged if fresh(f)]
+        if not content_words(topic):
+            return _with_pairs(conn, ranged[:k], model)
+
+    q = _unit(embed([topic or question])[0])
+    by_vector = _vector_search(conn, q, model, conversation, CANDIDATES, since, until)
+    by_text = _text_search(conn, topic, q, model, conversation, CANDIDATES, since, until)
+
+    fused: Dict[int, dict] = {}
+    for ranking, lexical in ((by_vector, False), (by_text, True)):
+        for rank, f in enumerate(ranking):
+            entry = fused.setdefault(f["id"], {**f, "rrf": 0.0, "lexical": False})
+            entry["rrf"] += 1.0 / (RRF_K + rank + 1)
+            entry["lexical"] = entry["lexical"] or lexical
+    chosen = [f for f in sorted(fused.values(), key=lambda f: -f["rrf"])
+              if fresh(f) and (f["score"] >= min_score
+                               or (f["lexical"] and f["score"] >= min_score_with_words))]
+    if not chosen and ranged:
+        # A date and a topic that matched nothing: what was said that day still answers.
+        chosen = ranged
+    for f in chosen:
+        f.pop("rrf", None)
+        f.pop("lexical", None)
+    return _with_pairs(conn, chosen[:k], model)
+
+
+def _with_pairs(conn, found: List[dict], model: str) -> List[dict]:
+    for f in found:
+        f["pair"] = _pair(conn, f, model)
+        f.pop("id", None)
+    return found
 
 
 def forget_conversation(conn: sqlite3.Connection, conversation: str) -> int:
-    """Removes every chunk of a conversation. Returns how many."""
+    """Removes every chunk of a conversation (and its full-text entries). Returns how many."""
     if not table_exists(conn):
         return 0
+    ensure_schema(conn)
     n = conn.execute(f"DELETE FROM {TABLE} WHERE conversation = ?", (conversation,)).rowcount
     conn.commit()
     return n

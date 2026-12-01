@@ -39,9 +39,12 @@ MIN_WORD = 3
 #: "¿qué te dije del proveedor de empaques?" scored 0.34 with it and 0.55 without it.
 _SAID = (r"(?:te dije|te hab[ií]a dicho|te cont[eé]|te coment[eé]|mencion[eé]|me dijiste|me contaste|"
          r"mencionaste|hablamos|dijimos|quedamos|"
-         r"i (?:told|said|mentioned)|you (?:told|said|mentioned)|did i (?:tell|say|mention)|"
-         r"did you (?:tell|say|mention)|we (?:talked|said|discussed|agreed)|were we talking|"
-         r"te disse|eu disse|voc[eê] (?:me )?disse|mencionei|mencionou|falamos|combinamos)")
+         r"anot[eé]|anotamos|apunt[eé]|apuntamos|"
+         r"i (?:told|said|mentioned|noted)|you (?:told|said|mentioned)|did i (?:tell|say|mention)|"
+         r"did you (?:tell|say|mention)|did we (?:talk|discuss|say|note)|we (?:talked|said|discussed|agreed|noted)|"
+         r"were we talking|wrote down|"
+         r"te disse|eu disse|voc[eê] (?:me )?disse|mencionei|mencionou|falamos|combinamos|anotamos)")
+_SAID_RE = re.compile(rf"\b{_SAID}\b", re.IGNORECASE)
 _WRAPPER = re.compile(rf"{_SAID}|^\s*¿?\s*(?:recuerdas|te acuerdas( de)?|do you remember|"
                       r"remember|(?:voc[eê] )?(?:se )?lembra( de)?)\b|\b(?:que|lo que|what|o que)\b",
                       re.IGNORECASE)
@@ -99,6 +102,12 @@ def content_words(text: str) -> Set[str]:
         for w in re.sub(r"[^a-z0-9\s+]", " ", without_accents(text)).split()
         if w not in STOPWORDS and len(w) >= MIN_WORD
     }
+
+
+def asks_what_was_said(question: str) -> bool:
+    """Is it about the conversation itself ("what did I tell you", "¿de qué hablamos…")? Then a
+    date in it is *when it was said*; otherwise a date is part of the topic."""
+    return bool(_SAID_RE.search(question or ""))
 
 
 def strip_wrapper(question: str) -> str:

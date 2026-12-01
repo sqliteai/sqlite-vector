@@ -5,11 +5,12 @@ The embedding model is fake on purpose: one dimension per known word. That is en
 chunking, filtering by conversation, the recall gate and forgetting, with no network or model.
 """
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import orbit
-from orbit import memory, text
+from orbit import dates, memory, text
 
 WORDS = ["budget", "supplier", "weather", "rain", "invoice", "meeting"]
 MODEL = "fake"
@@ -110,13 +111,25 @@ def test_role_and_time_come_back_with_the_chunk(conn, say):
 # ── Recall ───────────────────────────────────────────────────────────────────
 
 
-def test_below_the_score_it_needs_shared_words():
-    """Cosine alone did not separate (measured in Aimee): below MIN_SCORE, shared words decide."""
-    assert memory.passes({"score": memory.MIN_SCORE + 0.01, "chunk": "unrelated"}, "anything")
-    assert memory.passes({"score": memory.MIN_SCORE_WITH_WORDS + 0.01, "chunk": "My boss is Laura"},
-                         "who is my boss")
-    assert not memory.passes({"score": memory.MIN_SCORE - 0.01, "chunk": "It rains tomorrow"},
-                             "overdue tasks today")
+def test_a_name_buried_in_a_long_conversation_is_found_by_full_text(conn, say):
+    """
+    Vectors alone rank a fact out of the top when many messages look alike; full text finds the
+    exact word. Here the fake model sees nothing of "Rodrigo" (not one of its words).
+    """
+    for i in range(30):
+        say("c1", f"The meeting about the budget number {i} went fine")
+    say("c1", "My shift partner is Rodrigo Salcedo")
+    found = memory.recall(conn, "who is Rodrigo?", embed=fake_embed, model=MODEL,
+                          conversation="c1", min_score_with_words=0.0)
+    assert any("Rodrigo" in f["chunk"] for f in found)
+
+
+def test_without_a_full_text_match_it_needs_a_high_similarity(conn, say):
+    """Cosine alone did not separate (measured): below MIN_SCORE a full-text match is required."""
+    say("c1", "Tomorrow there will be rain")
+    found = memory.recall(conn, "weather forecast please", embed=fake_embed, model=MODEL,
+                          min_score=1.01, min_score_with_words=0.0)
+    assert found == []
 
 
 def test_recall_skips_the_window_and_the_question_itself(conn, say):
@@ -137,6 +150,84 @@ def test_recall_on_an_empty_database_is_empty(conn):
     assert memory.recall(conn, "anything", embed=fake_embed, model=MODEL) == []
 
 
+# ── Dates ────────────────────────────────────────────────────────────────────
+
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)  # a Monday
+
+
+@pytest.mark.parametrize("phrase,day", [
+    ("¿de qué hablamos ayer?", "2026-11-29"),
+    ("what did we talk about yesterday?", "2026-11-29"),
+    ("o que falamos ontem?", "2026-11-29"),
+    ("¿qué te dije el martes 25?", "2026-11-25"),
+    ("¿qué te conté el 26 de noviembre?", "2026-11-26"),
+    ("what did I tell you on November 25th?", "2026-11-25"),
+    ("what did I tell you on the 26th?", "2026-11-26"),
+    ("o que eu te disse no dia 24?", "2026-11-24"),
+    ("¿qué anotamos el jueves?", "2026-11-26"),
+    ("¿y anteayer?", "2026-11-28"),
+])
+def test_a_date_in_words_becomes_a_day(phrase, day):
+    start, end, _rest, _relative = dates.find_range(phrase, NOW)
+    assert start.date().isoformat() == day
+    assert end - start == timedelta(days=1)
+
+
+def test_a_date_is_never_in_the_future_unless_it_says_so():
+    """"el 15" on the 30th is the 15th of this month; "el 31" is last month's 31st."""
+    assert dates.find_range("¿qué te dije el día 31?", NOW)[0].date().isoformat() == "2026-10-31"
+    assert dates.find_range("dame el clima de mañana", NOW)[0].date().isoformat() == "2026-12-01"
+
+
+def test_last_week_is_monday_to_sunday():
+    start, end, _rest, relative = dates.find_range("¿qué hablamos la semana pasada?", NOW)
+    assert (start.date().isoformat(), end.date().isoformat(), relative) == ("2026-11-23", "2026-11-30", True)
+
+
+def test_no_date_no_range():
+    assert dates.find_range("¿cuál era el presupuesto?", NOW) is None
+    assert dates.find_range("la segunda vez que lo pedí", NOW) is None  # "segunda" is not Monday here
+
+
+def test_a_question_about_the_conversation_filters_by_the_day_it_was_said(conn, say):
+    say("c1", "The budget for the supplier is 3,000", ts="2026-11-25T10:00:00Z")
+    say("c1", "Tomorrow there will be rain", ts="2026-11-26T10:00:00Z")
+    found = memory.recall(conn, "what did we talk about on November 26th?", embed=fake_embed,
+                          model=MODEL, conversation="c1", now=NOW)
+    assert [f["chunk"] for f in found] == ["Tomorrow there will be rain"]
+
+
+def test_a_date_that_is_the_topic_is_not_a_filter(conn, say):
+    """"¿qué pasa el 15 de diciembre?" asks about an event on that day, said on another one."""
+    say("c1", "The supplier audit is on December 15th", ts="2026-11-25T10:00:00Z")
+    found = memory.recall(conn, "what happens on December 15th?", embed=fake_embed, model=MODEL,
+                          conversation="c1", now=NOW, min_score_with_words=0.0)
+    assert any("audit" in f["chunk"] for f in found)
+
+
+# ── Pairs ────────────────────────────────────────────────────────────────────
+
+
+def test_each_recall_brings_the_other_half_of_its_exchange(conn, say):
+    say("c1", "How should I plan the budget?", role="user")
+    say("c1", "Split the budget by supplier and by month.", role="assistant")
+    found = memory.recall(conn, "what did you say about the budget by supplier?", embed=fake_embed,
+                          model=MODEL, conversation="c1", min_score_with_words=0.0)
+    answer = next(f for f in found if f["role"] == "assistant")
+    assert answer["pair"] == {"role": "user", "chunk": "How should I plan the budget?"}
+
+
+# ── Full-text index ──────────────────────────────────────────────────────────
+
+
+def test_chunks_stored_before_the_index_existed_get_indexed(conn, say):
+    say("c1", "My shift partner is Rodrigo Salcedo")
+    conn.execute(f"DROP TABLE {memory.FTS}")
+    memory.ensure_schema(conn)
+    rows = conn.execute(f"SELECT rowid FROM {memory.FTS} WHERE {memory.FTS} MATCH 'rodrigo'").fetchall()
+    assert len(rows) == 1
+
+
 # ── Forgetting ───────────────────────────────────────────────────────────────
 
 
@@ -145,6 +236,7 @@ def test_a_forgotten_conversation_is_not_found(conn, say):
     say("c2", "The budget for the invoice is 50")
     assert memory.forget_conversation(conn, "c1") == 1
     assert {f["conversation"] for f in memory.search(conn, "budget", embed=fake_embed, model=MODEL)} == {"c2"}
+    assert conn.execute(f"SELECT count(*) FROM {memory.FTS} WHERE {memory.FTS} MATCH 'supplier'").fetchone()[0] == 0
 
 
 def test_missing_sources_lists_what_has_no_vector_yet(conn, say):
