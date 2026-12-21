@@ -48,7 +48,6 @@ static inline double float64_sum_vector_f64m4 (vfloat64m4_t vec, size_t vl) {
 // Reduces a vector by summing all of it's elements into a single scalar integer
 static inline uint64_t uint64_sum_vector_u64m8 (vuint64m8_t vec, size_t vl) {
     vuint64m1_t acc = __riscv_vmv_s_x_u64m1(0, 1);
-    vl = __riscv_vsetvl_e64m8(vl);
     acc = __riscv_vredsum_vs_u64m8_u64m1(vec, acc, vl);
     return __riscv_vmv_x_s_u64m1_u64(acc);
 }
@@ -141,7 +140,7 @@ float float32_distance_l2_impl_rvv (const void *v1, const void *v2, int n, bool 
 
         // L2 = (a[i] - b[i]) + acc
         vfloat32m8_t vdiff = __riscv_vfsub_vv_f32m8(va, vb, vl);
-        vl2 = __riscv_vfmacc_vv_f32m8(vl2, vdiff, vdiff, vl);
+        vl2 = __riscv_vfmacc_vv_f32m8_tu(vl2, vdiff, vdiff, vl);
         
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -182,7 +181,7 @@ float float32_distance_l1_rvv (const void *v1, const void *v2, int n) {
         // SAD = abs(a[i] - b[i]) + acc
         vfloat32m8_t vdiff = __riscv_vfsub_vv_f32m8(va, vb, vl);
         vfloat32m8_t vabs = __riscv_vfabs_v_f32m8(vdiff, vl);
-        vsad = __riscv_vfadd_vv_f32m8(vsad, vabs, vl);
+        vsad = __riscv_vfadd_vv_f32m8_tu(vsad, vsad, vabs, vl);
         
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -212,7 +211,7 @@ float float32_distance_dot_rvv (const void *v1, const void *v2, int n) {
 
         // Compute the dot product for the entire register, and sum the
         // results into the accumuating register
-        vdot = __riscv_vfmacc_vv_f32m8(vdot, va, vb, vl);
+        vdot = __riscv_vfmacc_vv_f32m8_tu(vdot, va, vb, vl);
         
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -246,11 +245,11 @@ float float32_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vfloat32m4_t vb = __riscv_vle32_v_f32m4(b, vl);
 
         // Compute the dot product for the entire register
-        vdot = __riscv_vfmacc_vv_f32m4(vdot, va, vb, vl);
+        vdot = __riscv_vfmacc_vv_f32m4_tu(vdot, va, vb, vl);
 
         // Also calculate the magnitude value for both a and b
-        vmagn_a = __riscv_vfmacc_vv_f32m4(vmagn_a, va, va, vl);
-        vmagn_b = __riscv_vfmacc_vv_f32m4(vmagn_b, vb, vb, vl);
+        vmagn_a = __riscv_vfmacc_vv_f32m4_tu(vmagn_a, va, va, vl);
+        vmagn_b = __riscv_vfmacc_vv_f32m4_tu(vmagn_b, vb, vb, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -297,7 +296,7 @@ static inline float float16_distance_l2_impl_rvv(const void *v1, const void *v2,
         vbool16_t not_nan = rvv_both_not_nan_f64m4(va, vb, vl);
 
         vfloat64m4_t vdiff = __riscv_vfsub_vv_f64m4(va, vb, vl);
-        vsum = __riscv_vfmacc_vv_f64m4_m(not_nan, vsum, vdiff, vdiff, vl);
+        vsum = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vsum, vdiff, vdiff, vl);
 
         a += vl;
         b += vl;
@@ -341,7 +340,7 @@ float float16_distance_l1_rvv (const void *v1, const void *v2, int n) {
 
         vfloat64m4_t vdiff = __riscv_vfsub_vv_f64m4(va, vb, vl);
         vfloat64m4_t vabs = __riscv_vfabs_v_f64m4(vdiff, vl);
-        vsum = __riscv_vfadd_vv_f64m4_m(not_nan, vsum, vabs, vl);
+        vsum = __riscv_vfadd_vv_f64m4_tumu(not_nan, vsum, vsum, vabs, vl);
 
         a += vl;
         b += vl;
@@ -387,7 +386,7 @@ float float16_distance_dot_rvv (const void *v1, const void *v2, int n) {
         }
 
         // Accumulate only valid lanes; NaN lanes are skipped.
-        vdot = __riscv_vfadd_vv_f64m4_m(not_nan, vdot, vprod, vl);
+        vdot = __riscv_vfadd_vv_f64m4_tumu(not_nan, vdot, vdot, vprod, vl);
 
         a += vl;
         b += vl;
@@ -430,9 +429,9 @@ float float16_distance_cosine_rvv (const void *v1, const void *v2, int n) {
 
         // Accumulate dot and squared norms on valid lanes.
         vfloat64m4_t vprod = __riscv_vfmul_vv_f64m4(va, vb, vl);
-        vdot = __riscv_vfadd_vv_f64m4_m(not_nan, vdot, vprod, vl);
-        vnx = __riscv_vfmacc_vv_f64m4_m(not_nan, vnx, va, va, vl);
-        vny = __riscv_vfmacc_vv_f64m4_m(not_nan, vny, vb, vb, vl);
+        vdot = __riscv_vfadd_vv_f64m4_tumu(not_nan, vdot, vdot, vprod, vl);
+        vnx = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vnx, va, va, vl);
+        vny = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vny, vb, vb, vl);
 
         a += vl;
         b += vl;
@@ -479,7 +478,7 @@ static inline float bfloat16_distance_l2_impl_rvv(const void *v1, const void *v2
 
         // Skip NaN diff lanes.
         vbool16_t not_nan = __riscv_vmfeq_vv_f64m4_b16(vdiff, vdiff, vl);
-        vsum = __riscv_vfmacc_vv_f64m4_m(not_nan, vsum, vdiff, vdiff, vl);
+        vsum = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vsum, vdiff, vdiff, vl);
 
         a += vl;
         b += vl;
@@ -512,7 +511,7 @@ float bfloat16_distance_l1_rvv (const void *v1, const void *v2, int n) {
 
         vfloat32m8_t vdiff = __riscv_vfsub_vv_f32m8(va, vb, vl);
         vfloat32m8_t vabs = __riscv_vfabs_v_f32m8(vdiff, vl);
-        vsum = __riscv_vfadd_vv_f32m8(vsum, vabs, vl);
+        vsum = __riscv_vfadd_vv_f32m8_tu(vsum, vsum, vabs, vl);
 
         a += vl;
         b += vl;
@@ -533,7 +532,7 @@ float bfloat16_distance_dot_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e32m8(i);
         vfloat32m8_t va = rvv_load_bf16_as_f32m8(a, vl);
         vfloat32m8_t vb = rvv_load_bf16_as_f32m8(b, vl);
-        vdot = __riscv_vfmacc_vv_f32m8(vdot, va, vb, vl);
+        vdot = __riscv_vfmacc_vv_f32m8_tu(vdot, va, vb, vl);
 
         a += vl;
         b += vl;
@@ -558,9 +557,9 @@ float bfloat16_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vfloat32m4_t va = rvv_load_bf16_as_f32m4(a, vl);
         vfloat32m4_t vb = rvv_load_bf16_as_f32m4(b, vl);
 
-        vdot = __riscv_vfmacc_vv_f32m4(vdot, va, vb, vl);
-        vnx = __riscv_vfmacc_vv_f32m4(vnx, va, va, vl);
-        vny = __riscv_vfmacc_vv_f32m4(vny, vb, vb, vl);
+        vdot = __riscv_vfmacc_vv_f32m4_tu(vdot, va, vb, vl);
+        vnx = __riscv_vfmacc_vv_f32m4_tu(vnx, va, va, vl);
+        vny = __riscv_vfmacc_vv_f32m4_tu(vny, vb, vb, vl);
 
         a += vl;
         b += vl;
@@ -586,7 +585,7 @@ float uint8_distance_l2_impl_rvv (const void *v1, const void *v2, int n, bool us
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
-    vint32m8_t vl2 = __riscv_vmv_s_x_i32m8(0, vl);
+    vint32m8_t vl2 = __riscv_vmv_v_x_i32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -609,7 +608,7 @@ float uint8_distance_l2_impl_rvv (const void *v1, const void *v2, int n, bool us
         // L2 = (a[i] - b[i]) + acc
         // The subtract is signed, but the accumulate is unsigned
         vint32m8_t vdiff = __riscv_vwsub_vv_i32m8(va_wides, vb_wides, vl);
-        vl2 = __riscv_vmacc_vv_i32m8(vl2, vdiff, vdiff, vl);
+        vl2 = __riscv_vmacc_vv_i32m8_tu(vl2, vdiff, vdiff, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -635,7 +634,7 @@ float uint8_distance_dot_rvv (const void *v1, const void *v2, int n) {
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
-    vuint32m8_t vdot = __riscv_vmv_s_x_u32m8(0, vl);
+    vuint32m8_t vdot = __riscv_vmv_v_x_u32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -654,7 +653,7 @@ float uint8_distance_dot_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e16m4(i);
 
         // Do a widening multiply-accumulate to 32 bits
-        vdot = __riscv_vwmaccu_vv_u32m8(vdot, va_wide, vb_wide, vl);
+        vdot = __riscv_vwmaccu_vv_u32m8_tu(vdot, va_wide, vb_wide, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -672,7 +671,7 @@ float uint8_distance_l1_rvv (const void *v1, const void *v2, int n) {
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
-    vuint32m8_t vl1 = __riscv_vmv_s_x_u32m8(0, vl);
+    vuint32m8_t vl1 = __riscv_vmv_v_x_u32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -691,7 +690,7 @@ float uint8_distance_l1_rvv (const void *v1, const void *v2, int n) {
 
         // Now widen it to 32bits and add to the accumulator
         vuint32m8_t vwide = __riscv_vwcvtu_x_x_v_u32m8(vabs, vl);
-        vl1 = __riscv_vadd_vv_u32m8(vl1, vwide, vl);
+        vl1 = __riscv_vadd_vv_u32m8_tu(vl1, vl1, vwide, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -711,9 +710,9 @@ float uint8_distance_cosine_rvv (const void *v1, const void *v2, int n) {
     size_t vl = __riscv_vsetvlmax_e32m8();
 
     // Zero out the starting registers
-    vuint32m8_t vdot = __riscv_vmv_s_x_u32m8(0, vl);
-    vuint32m8_t vmagn_a = __riscv_vmv_s_x_u32m8(0, vl);
-    vuint32m8_t vmagn_b = __riscv_vmv_s_x_u32m8(0, vl);
+    vuint32m8_t vdot = __riscv_vmv_v_x_u32m8(0, vl);
+    vuint32m8_t vmagn_a = __riscv_vmv_v_x_u32m8(0, vl);
+    vuint32m8_t vmagn_b = __riscv_vmv_v_x_u32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -730,11 +729,11 @@ float uint8_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e16m4(i);
 
         // Compute the dot product for the entire register (widening madd)
-        vdot = __riscv_vwmaccu_vv_u32m8(vdot, va_wide, vb_wide, vl);
+        vdot = __riscv_vwmaccu_vv_u32m8_tu(vdot, va_wide, vb_wide, vl);
 
         // Also calculate the magnitude value for both a and b (widening madd)
-        vmagn_a = __riscv_vwmaccu_vv_u32m8(vmagn_a, va_wide, va_wide, vl);
-        vmagn_b = __riscv_vwmaccu_vv_u32m8(vmagn_b, vb_wide, vb_wide, vl);
+        vmagn_a = __riscv_vwmaccu_vv_u32m8_tu(vmagn_a, va_wide, va_wide, vl);
+        vmagn_b = __riscv_vwmaccu_vv_u32m8_tu(vmagn_b, vb_wide, vb_wide, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -763,7 +762,7 @@ float int8_distance_l2_impl_rvv (const void *v1, const void *v2, int n, bool use
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
-    vint32m8_t vl2 = __riscv_vmv_s_x_i32m8(0, vl);
+    vint32m8_t vl2 = __riscv_vmv_v_x_i32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -781,7 +780,7 @@ float int8_distance_l2_impl_rvv (const void *v1, const void *v2, int n, bool use
 
         // L2 = (a[i] - b[i]) + acc
         vint32m8_t vdiff = __riscv_vwsub_vv_i32m8(va_wide, vb_wide, vl);
-        vl2 = __riscv_vmacc_vv_i32m8(vl2, vdiff, vdiff, vl);
+        vl2 = __riscv_vmacc_vv_i32m8_tu(vl2, vdiff, vdiff, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -807,7 +806,7 @@ float int8_distance_dot_rvv (const void *v1, const void *v2, int n) {
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
-    vint32m8_t vdot = __riscv_vmv_s_x_i32m8(0, vl);
+    vint32m8_t vdot = __riscv_vmv_v_x_i32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -826,7 +825,7 @@ float int8_distance_dot_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e16m4(i);
 
         // Do a widening multiply-accumulate to 32 bits
-        vdot = __riscv_vwmacc_vv_i32m8(vdot, va_wide, vb_wide, vl);
+        vdot = __riscv_vwmacc_vv_i32m8_tu(vdot, va_wide, vb_wide, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -844,7 +843,7 @@ float int8_distance_l1_rvv (const void *v1, const void *v2, int n) {
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
-    vint32m8_t vl1 = __riscv_vmv_s_x_i32m8(0, vl);
+    vint32m8_t vl1 = __riscv_vmv_v_x_i32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -863,7 +862,7 @@ float int8_distance_l1_rvv (const void *v1, const void *v2, int n) {
 
         // Now widen it to 32bits and add to the accumulator
         vint32m8_t vwide = __riscv_vwcvt_x_x_v_i32m8(vabs, vl);
-        vl1 = __riscv_vadd_vv_i32m8(vl1, vwide, vl);
+        vl1 = __riscv_vadd_vv_i32m8_tu(vl1, vl1, vwide, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -883,9 +882,9 @@ float int8_distance_cosine_rvv (const void *v1, const void *v2, int n) {
     size_t vl = __riscv_vsetvlmax_e32m8();
 
     // Zero out the starting registers
-    vint32m8_t vdot = __riscv_vmv_s_x_i32m8(0, vl);
-    vint32m8_t vmagn_a = __riscv_vmv_s_x_i32m8(0, vl);
-    vint32m8_t vmagn_b = __riscv_vmv_s_x_i32m8(0, vl);
+    vint32m8_t vdot = __riscv_vmv_v_x_i32m8(0, vl);
+    vint32m8_t vmagn_a = __riscv_vmv_v_x_i32m8(0, vl);
+    vint32m8_t vmagn_b = __riscv_vmv_v_x_i32m8(0, vl);
 
     // Iterate by VL elements
     for (size_t i = n; i > 0; i -= vl) {
@@ -902,11 +901,11 @@ float int8_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e16m4(i);
 
         // Compute the dot product for the entire register (widening madd)
-        vdot = __riscv_vwmacc_vv_i32m8(vdot, va_wide, vb_wide, vl);
+        vdot = __riscv_vwmacc_vv_i32m8_tu(vdot, va_wide, vb_wide, vl);
 
         // Also calculate the magnitude value for both a and b (widening madd)
-        vmagn_a = __riscv_vwmacc_vv_i32m8(vmagn_a, va_wide, va_wide, vl);
-        vmagn_b = __riscv_vwmacc_vv_i32m8(vmagn_b, vb_wide, vb_wide, vl);
+        vmagn_a = __riscv_vwmacc_vv_i32m8_tu(vmagn_a, va_wide, va_wide, vl);
+        vmagn_b = __riscv_vwmacc_vv_i32m8_tu(vmagn_b, vb_wide, vb_wide, vl);
 
         // Advance the a and b pointers to the next offset
         a = &a[vl];
@@ -960,34 +959,24 @@ vuint64m8_t vpopcnt_u64m8(vuint64m8_t v, size_t vl) {
 float bit1_distance_hamming_rvv (const void *v1, const void *v2, int n) {
     const uint8_t *a = (const uint8_t *)v1;
     const uint8_t *b = (const uint8_t *)v2;
+    size_t vlmax = __riscv_vsetvlmax_e64m8();
+    vuint64m8_t distance = __riscv_vmv_v_x_u64m8(0, vlmax);
 
-    // We accumulate the results into a vector register
-    size_t vl = __riscv_vsetvlmax_e64m8();
-    vuint64m8_t vdistance = __riscv_vmv_s_x_u64m8(0, vl);
-
-    // Iterate by VL elements
-    for (size_t i = n; i > 0; i -= vl) {
-        // Use LMUL=8, we have 4 registers to work with.
-        vl = __riscv_vsetvl_e64m8(i);
-
-        // Load the vectors into the registers and cast them into a u64 inplace
-        vuint64m8_t va = __riscv_vreinterpret_v_u8m8_u64m8(__riscv_vle8_v_u8m8(a, vl));
-        vuint64m8_t vb = __riscv_vreinterpret_v_u8m8_u64m8(__riscv_vle8_v_u8m8(b, vl));
-
-        vuint64m8_t xor = __riscv_vxor_vv_u64m8(va, vb, vl);
-        vuint64m8_t popcnt = vpopcnt_u64m8(xor, vl);
-        vdistance = __riscv_vadd_vv_u64m8(vdistance, popcnt, vl);
-
-        // Advance the a and b pointers to the next offset. Here we multiply by 8 because
-        // the vectors are defined as u8, but VL is defined in elements of 64bits.
-        a = &a[vl * 8];
-        b = &b[vl * 8];
+    while (n >= 8) {
+        size_t vl = __riscv_vsetvl_e64m8(n / 8);
+        vuint64m8_t va = __riscv_vreinterpret_v_u8m8_u64m8(__riscv_vle8_v_u8m8(a, vl * 8));
+        vuint64m8_t vb = __riscv_vreinterpret_v_u8m8_u64m8(__riscv_vle8_v_u8m8(b, vl * 8));
+        vuint64m8_t x = __riscv_vxor_vv_u64m8(va, vb, vl);
+        distance = __riscv_vadd_vv_u64m8_tu(distance, distance, vpopcnt_u64m8(x, vl), vl);
+        a += vl * 8;
+        b += vl * 8;
+        n -= vl * 8;
     }
 
-    // Copy the accumulator back into a scalar register
-    return (float) uint64_sum_vector_u64m8(vdistance, vl);
+    uint64_t result = uint64_sum_vector_u64m8(distance, vlmax);
+    for (int i = 0; i < n; ++i) result += __builtin_popcount((unsigned)(a[i] ^ b[i]));
+    return (float)result;
 }
-
 
 #endif
 
