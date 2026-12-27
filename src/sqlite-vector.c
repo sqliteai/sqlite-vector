@@ -115,6 +115,22 @@ SQLITE_EXTENSION_INIT1
 #define VECTOR_COLUMN_MEMIDX                        3
 #define VECTOR_COLUMN_ROWID                         4
 #define VECTOR_COLUMN_DISTANCE                      5
+#define VECTOR_COLUMN_CANDIDATE                     6
+
+// xBestIndex -> xFilter: the plan has a candidate list, as the last argument
+#define VECTOR_IDX_LIST_IN                          4       // an IN list SQLite hands over whole
+#define VECTOR_IDX_LIST_VALUE                       8       // a single value
+
+// sqlite3_vtab_in() and sqlite3_vtab_rhs_value() arrived in 3.38.0. A build against older
+// headers, a host library older than that at run time, or a build with
+// SQLITE_VECTOR_OMIT_VTAB_IN (which is how that path is tested) never takes a list.
+#if SQLITE_VERSION_NUMBER >= 3038000 && !defined(SQLITE_VECTOR_OMIT_VTAB_IN)
+#define VECTOR_HAVE_VTAB_IN                         1
+#endif
+
+// a list is read row by row through the primary key when its length times this is at
+// most the range of rowids it spans; otherwise that range is scanned
+#define FILTER_LOOKUP_COST                          8
 
 #define OPTION_KEY_TYPE                             "type"
 #define OPTION_KEY_DIMENSION                        "dimension"
@@ -140,6 +156,7 @@ typedef struct {
     int             refcount;               // guarded by qmutex
     int             counter;                // number of quantized vectors in data
     sqlite3_int64   bytes;                  // usable bytes in data
+    bool            sorted;                 // rows are in ascending rowid order
     uint8_t         data[];
 } preload_index;
 
@@ -218,6 +235,25 @@ typedef struct {
         preload_index       *preload_ref;   // reference held while data points into it
     } stream;
     
+    // CANDIDATE LIST: only these rowids are scored (candidate IN (...), or rowid IN (...)
+    // in streaming mode). The modes read it row by row through the primary key, scan its
+    // range, walk the quantized chunks it touches, or the preloaded index.
+    struct {
+        bool                active;
+        int64_t             *ids;           // sorted, distinct
+        int                 count;
+        int                 mode;
+        int                 pos;            // next index into ids (FILTER_LOOKUP, FILTER_SEEK)
+        sqlite3_stmt        *vm;            // rows (FILTER_LOOKUP, FILTER_RANGE) or chunk headers (FILTER_CHUNKS)
+        sqlite3_stmt        *vm_data;       // the data of one chunk (FILTER_CHUNKS)
+        const uint8_t       *data;          // current chunk, or the preloaded index
+        int                 dcounter;
+        int                 dindex;
+        int                 lo, hi;         // the part of ids a row may match
+        size_t              stride;         // bytes per quantized row, rowid included
+        size_t              min_bytes;      // smallest usable vector blob (FILTER_LOOKUP, FILTER_RANGE)
+    } filter;
+    
     // NON-STREAMING VT INTERFACE
     int64_t             *rowids;
     double              *distance;
@@ -246,6 +282,7 @@ static preload_index *preload_index_new (sqlite3_int64 bytes) {
     idx->refcount = 1;
     idx->counter = 0;
     idx->bytes = bytes;
+    idx->sorted = false;
     return idx;
 }
 
@@ -2362,6 +2399,14 @@ static void vector_quantize_preload (sqlite3_context *context, int argc, sqlite3
     }
     
     idx->counter = (int)counter;
+    // the index is written in rowid order; a candidate list can then seek in it
+    idx->sorted = true;
+    for (sqlite3_int64 i = 1; i < counter; ++i) {
+        if (INT64_FROM_INT8PTR(buffer + (size_t)i * row_stride) <= INT64_FROM_INT8PTR(buffer + (size_t)(i - 1) * row_stride)) {
+            idx->sorted = false;
+            break;
+        }
+    }
     // seek, not required: rows removed between the two queries leave the tail of the
     // buffer uninitialised, and the scans bound themselves with this length
     idx->bytes = seek;
@@ -2831,6 +2876,351 @@ static int vFullScanCursorNext (sqlite3_vtab_cursor *cur);
 static int vStreamScanCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size);
 static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1size);
 
+// MARK: - Candidate list -
+
+static inline void vTopKReplaceWorst (vFullScanCursor *c, double distance, int64_t rowid);
+
+enum { FILTER_LOOKUP = 1, FILTER_RANGE, FILTER_CHUNKS, FILTER_SEEK, FILTER_WALK };
+
+// SQLite compares an integer rowid with each value of the list: a REAL equal to an
+// integer matches it, NULL never matches, and TEXT or BLOB never equal an integer (the
+// list arrives with the column's affinity already applied, so a rowid IN ('3') comes
+// here as the integer 3)
+static bool vFilterValueToRowid (sqlite3_value *value, int64_t *out) {
+    switch (sqlite3_value_type(value)) {
+        case SQLITE_INTEGER:
+            *out = (int64_t)sqlite3_value_int64(value);
+            return true;
+        case SQLITE_FLOAT: {
+            double d = sqlite3_value_double(value);
+            if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0) || d != floor(d)) return false;
+            *out = (int64_t)d;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int vFilterCompare (const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+// first index in [lo, hi) whose id is >= id
+static int vFilterLowerBound (const int64_t *ids, int lo, int hi, int64_t id) {
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (ids[mid] < id) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+static bool vFilterHas (const vFullScanCursor *c, int64_t id) {
+    int i = vFilterLowerBound(c->filter.ids, c->filter.lo, c->filter.hi, id);
+    return (i < c->filter.hi && c->filter.ids[i] == id);
+}
+
+// lets go of the statements, keeps the list
+static void vFilterClose (vFullScanCursor *c) {
+    if (c->filter.vm) sqlite3_finalize(c->filter.vm);
+    if (c->filter.vm_data) sqlite3_finalize(c->filter.vm_data);
+    c->filter.vm = NULL;
+    c->filter.vm_data = NULL;
+    c->filter.data = NULL;
+}
+
+static void vFilterReset (vFullScanCursor *c) {
+    vFilterClose(c);
+    if (c->filter.ids) sqlite3_free(c->filter.ids);
+    memset(&c->filter, 0, sizeof(c->filter));
+}
+
+static int vFilterCollect (vFullScanCursor *c, sqlite3_value *arg, bool is_in) {
+    int cap = 0;
+    int64_t id;
+    sqlite3_value *value = arg;
+    int rc = SQLITE_OK;
+
+    #ifdef VECTOR_HAVE_VTAB_IN
+    if (is_in) rc = sqlite3_vtab_in_first(arg, &value);
+    #else
+    if (is_in) return SQLITE_MISUSE;
+    #endif
+    while (rc == SQLITE_OK && value) {
+        if (vFilterValueToRowid(value, &id)) {
+            if (c->filter.count == cap) {
+                cap = cap ? cap * 2 : 64;
+                int64_t *ids = (int64_t *)sqlite3_realloc64(c->filter.ids, (sqlite3_uint64)cap * sizeof(int64_t));
+                if (!ids) return SQLITE_NOMEM;
+                c->filter.ids = ids;
+            }
+            c->filter.ids[c->filter.count++] = id;
+        }
+        if (!is_in) break;
+        #ifdef VECTOR_HAVE_VTAB_IN
+        rc = sqlite3_vtab_in_next(arg, &value);
+        #endif
+    }
+    if (rc != SQLITE_OK && rc != SQLITE_DONE) return rc;
+
+    // SQLite hands over an IN list without duplicates, but sorted only by its own collation
+    // of mixed types, and a single value needs nothing: sort and drop repeats once here
+    if (c->filter.count > 1) {
+        qsort(c->filter.ids, (size_t)c->filter.count, sizeof(int64_t), vFilterCompare);
+        int n = 1;
+        for (int i = 1; i < c->filter.count; ++i) {
+            if (c->filter.ids[i] != c->filter.ids[n - 1]) c->filter.ids[n++] = c->filter.ids[i];
+        }
+        c->filter.count = n;
+    }
+    c->filter.lo = 0;
+    c->filter.hi = c->filter.count;
+    return SQLITE_OK;
+}
+
+// full-precision rows: a short list is read row by row through the primary key, a long
+// one (or one dense within its range) by a scan of only the range it spans
+static int vFilterOpenRows (sqlite3 *db, vFullScanCursor *c) {
+    const table_context *t = c->table;
+    int64_t first = c->filter.ids[0];
+    int64_t last = c->filter.ids[c->filter.count - 1];
+    uint64_t span = (uint64_t)last - (uint64_t)first;
+    bool lookup = ((uint64_t)c->filter.count * FILTER_LOOKUP_COST) <= span;
+
+    char *sql = lookup
+        ? sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\" WHERE \"%w\" = ?1;", t->pk_name, t->c_name, t->t_name, t->pk_name)
+        : sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\" WHERE \"%w\" BETWEEN ?1 AND ?2;", t->pk_name, t->c_name, t->t_name, t->pk_name);
+    if (!sql) return SQLITE_NOMEM;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &c->filter.vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+
+    if (!lookup) {
+        sqlite3_bind_int64(c->filter.vm, 1, first);
+        sqlite3_bind_int64(c->filter.vm, 2, last);
+    }
+    c->filter.mode = lookup ? FILTER_LOOKUP : FILTER_RANGE;
+    c->filter.pos = 0;
+    c->filter.min_bytes = vector_bytes_for_dim(t->options.v_type, t->options.v_dim);
+    return SQLITE_OK;
+}
+
+// quantized rows on disk: the chunk headers are read first, and the data of a chunk only
+// when its [rowid1, rowid2] holds a listed rowid
+static int vFilterOpenChunks (sqlite3 *db, vFullScanCursor *c, size_t stride) {
+    const table_context *t = c->table;
+    char *sql = sqlite3_mprintf("SELECT rowid, rowid1, rowid2, counter FROM \"vector0_%w_%w\" WHERE rowid2 >= ?1 AND rowid1 <= ?2;", t->t_name, t->c_name);
+    if (!sql) return SQLITE_NOMEM;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &c->filter.vm, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+
+    sql = sqlite3_mprintf("SELECT data FROM \"vector0_%w_%w\" WHERE rowid = ?1;", t->t_name, t->c_name);
+    if (!sql) return SQLITE_NOMEM;
+    rc = sqlite3_prepare_v2(db, sql, -1, &c->filter.vm_data, NULL);
+    sqlite3_free(sql);
+    if (rc != SQLITE_OK) return rc;
+
+    sqlite3_bind_int64(c->filter.vm, 1, c->filter.ids[0]);
+    sqlite3_bind_int64(c->filter.vm, 2, c->filter.ids[c->filter.count - 1]);
+    c->filter.mode = FILTER_CHUNKS;
+    c->filter.stride = stride;
+    c->filter.data = NULL;
+    return SQLITE_OK;
+}
+
+// the preloaded index: seek each listed rowid when the index is in rowid order and the
+// list is short, otherwise walk it
+static int vFilterOpenMemory (vFullScanCursor *c, const preload_index *idx, size_t stride) {
+    if (idx->counter <= 0 || idx->bytes < 0 || (sqlite3_uint64)idx->bytes < (sqlite3_uint64)idx->counter * (sqlite3_uint64)stride) {
+        sqlite_vtab_set_error(c->base.pVtab, "Corrupted quantization data preloaded for '%s.%s'", c->table->t_name, c->table->c_name);
+        return SQLITE_CORRUPT;
+    }
+    c->filter.data = idx->data;
+    c->filter.dcounter = idx->counter;
+    c->filter.dindex = 0;
+    c->filter.pos = 0;
+    c->filter.stride = stride;
+    c->filter.mode = (idx->sorted && (uint64_t)c->filter.count * 16 < (uint64_t)idx->counter) ? FILTER_SEEK : FILTER_WALK;
+    return SQLITE_OK;
+}
+
+// the next listed row that has a vector: SQLITE_ROW with its rowid and the bytes that
+// follow the rowid (the vector, or the quantized row), SQLITE_DONE, or an error
+static int vFilterNextRow (vFullScanCursor *c, int64_t *rowid, const uint8_t **p) {
+    switch (c->filter.mode) {
+        case FILTER_LOOKUP: {
+            sqlite3_stmt *vm = c->filter.vm;
+            while (c->filter.pos < c->filter.count) {
+                sqlite3_reset(vm);
+                sqlite3_bind_int64(vm, 1, c->filter.ids[c->filter.pos++]);
+                int rc = sqlite3_step(vm);
+                if (rc == SQLITE_DONE) continue;
+                if (rc != SQLITE_ROW) return rc;
+                const uint8_t *blob = (const uint8_t *)sqlite3_column_blob(vm, 1);
+                if (!blob || (size_t)sqlite3_column_bytes(vm, 1) < c->filter.min_bytes) continue;
+                *rowid = (int64_t)sqlite3_column_int64(vm, 0);
+                *p = blob;
+                return SQLITE_ROW;
+            }
+            sqlite3_reset(vm);
+            return SQLITE_DONE;
+        }
+
+        case FILTER_RANGE: {
+            sqlite3_stmt *vm = c->filter.vm;
+            int rc;
+            while ((rc = sqlite3_step(vm)) == SQLITE_ROW) {
+                int64_t id = (int64_t)sqlite3_column_int64(vm, 0);
+                if (!vFilterHas(c, id)) continue;
+                const uint8_t *blob = (const uint8_t *)sqlite3_column_blob(vm, 1);
+                if (!blob || (size_t)sqlite3_column_bytes(vm, 1) < c->filter.min_bytes) continue;
+                *rowid = id;
+                *p = blob;
+                return SQLITE_ROW;
+            }
+            return rc;
+        }
+
+        case FILTER_SEEK: {
+            const size_t stride = c->filter.stride;
+            while (c->filter.pos < c->filter.count) {
+                int64_t id = c->filter.ids[c->filter.pos++];
+                // rows are ascending and so is the list: each search starts where the last ended
+                int lo = c->filter.dindex, hi = c->filter.dcounter;
+                while (lo < hi) {
+                    int mid = lo + (hi - lo) / 2;
+                    if (INT64_FROM_INT8PTR(c->filter.data + (size_t)mid * stride) < id) lo = mid + 1; else hi = mid;
+                }
+                c->filter.dindex = lo;
+                if (lo == c->filter.dcounter) return SQLITE_DONE;
+                const uint8_t *row = c->filter.data + (size_t)lo * stride;
+                if (INT64_FROM_INT8PTR(row) != id) continue;
+                c->filter.dindex = lo + 1;
+                *rowid = id;
+                *p = row + sizeof(int64_t);
+                return SQLITE_ROW;
+            }
+            return SQLITE_DONE;
+        }
+
+        case FILTER_WALK:
+        case FILTER_CHUNKS: {
+            const size_t stride = c->filter.stride;
+            for (;;) {
+                while (c->filter.data && c->filter.dindex < c->filter.dcounter) {
+                    const uint8_t *row = c->filter.data + (size_t)c->filter.dindex * stride;
+                    c->filter.dindex++;
+                    int64_t id = INT64_FROM_INT8PTR(row);
+                    if (!vFilterHas(c, id)) continue;
+                    *rowid = id;
+                    *p = row + sizeof(int64_t);
+                    return SQLITE_ROW;
+                }
+                if (c->filter.mode == FILTER_WALK) return SQLITE_DONE;
+
+                // the next chunk the list touches; the others are passed over on their header
+                c->filter.data = NULL;
+                sqlite3_reset(c->filter.vm_data);
+                int rc = sqlite3_step(c->filter.vm);
+                if (rc != SQLITE_ROW) return rc;
+                int64_t rowid1 = (int64_t)sqlite3_column_int64(c->filter.vm, 1);
+                int64_t rowid2 = (int64_t)sqlite3_column_int64(c->filter.vm, 2);
+                int lo = vFilterLowerBound(c->filter.ids, 0, c->filter.count, rowid1);
+                if (lo == c->filter.count || c->filter.ids[lo] > rowid2) continue;
+                int hi = vFilterLowerBound(c->filter.ids, lo, c->filter.count, rowid2);
+                if (hi < c->filter.count && c->filter.ids[hi] == rowid2) ++hi;
+
+                sqlite3_bind_int64(c->filter.vm_data, 1, sqlite3_column_int64(c->filter.vm, 0));
+                rc = sqlite3_step(c->filter.vm_data);
+                if (rc == SQLITE_DONE) continue;
+                if (rc != SQLITE_ROW) return rc;
+
+                int counter = sqlite3_column_int(c->filter.vm, 3);
+                const uint8_t *data = (const uint8_t *)sqlite3_column_blob(c->filter.vm_data, 0);
+                int bytes = sqlite3_column_bytes(c->filter.vm_data, 0);
+                // the same test every quantized scan makes before decoding a chunk
+                if (!data || counter <= 0 || bytes < 0 || (sqlite3_uint64)bytes < (sqlite3_uint64)counter * (sqlite3_uint64)stride) {
+                    sqlite_vtab_set_error(c->base.pVtab, "Corrupted quantization data for '%s.%s'", c->table->t_name, c->table->c_name);
+                    return SQLITE_CORRUPT;
+                }
+                c->filter.data = data;
+                c->filter.dcounter = counter;
+                c->filter.dindex = 0;
+                c->filter.lo = lo;
+                c->filter.hi = hi;
+            }
+        }
+    }
+    return SQLITE_MISUSE;
+}
+
+// one row's distance, from what the streaming setup prepared in c->stream
+static float vFilterDistance (vFullScanCursor *c, const uint8_t *p) {
+    const table_context *t = c->table;
+    float distance;
+    if (!c->is_quantized) {
+        int dim = c->stream.vdim;
+        int dist_size = (t->options.v_type == VECTOR_TYPE_BIT) ? ((dim + 7) / 8) : dim;
+        distance = c->stream.distance_fn(c->stream.vector, p, dist_size);
+    } else if (t->options.q_type == VECTOR_QUANT_TURBO) {
+        const int bits = c->stream.turbo_bits;
+        const size_t packed_size = turbo_bytes_for_dim(c->stream.vdim, bits);
+        const vector_distance distance_type = t->options.v_distance;
+        float scale = 0.0f;
+        memcpy(&scale, p, sizeof(float));
+        const uint8_t *packed = p + sizeof(float);
+        if (c->stream.turbo_query_lut && (distance_type == VECTOR_DISTANCE_DOT || distance_type == VECTOR_DISTANCE_COSINE)) {
+            float dot = turbo_dot_from_lut(packed, scale, c->stream.turbo_query_lut, c->stream.turbo_lut_rows, bits, (int)packed_size);
+            distance = (distance_type == VECTOR_DISTANCE_DOT) ? -dot : (1.0f - dot);
+            if (distance < 0.0f && distance_type == VECTOR_DISTANCE_COSINE) distance = 0.0f;
+        } else if (c->stream.turbo_query_lut && c->stream.turbo_norm_lut && (distance_type == VECTOR_DISTANCE_L2 || distance_type == VECTOR_DISTANCE_SQUARED_L2)) {
+            float dot = turbo_dot_from_lut(packed, scale, c->stream.turbo_query_lut, c->stream.turbo_lut_rows, bits, (int)packed_size);
+            float norm = turbo_dot_from_lut(packed, 1.0f, c->stream.turbo_norm_lut, c->stream.turbo_lut_rows, bits, (int)packed_size);
+            double d2 = (double)c->stream.turbo_qnorm_sq + ((double)scale * (double)scale * (double)norm) - 2.0 * (double)dot;
+            if (d2 < 0.0) d2 = 0.0;
+            distance = (distance_type == VECTOR_DISTANCE_L2) ? (float)sqrt(d2) : (float)d2;
+        } else {
+            distance = turbo_distance_from_rotated_query((const float *)c->stream.vector, c->stream.turbo_qnorm_sq, packed, scale, t->turbo_centroids, bits, c->stream.vdim, distance_type);
+        }
+    } else {
+        distance = c->stream.distance_fn(c->stream.vector, p, c->stream.vsize);
+    }
+    return nearly_zero_float32(distance) ? 0.0f : distance;
+}
+
+static int vFilterStreamNext (vFullScanCursor *c) {
+    int64_t rowid = 0;
+    const uint8_t *p = NULL;
+    int rc = vFilterNextRow(c, &rowid, &p);
+    if (rc == SQLITE_DONE) {
+        c->stream.is_eof = 1;
+        vFilterClose(c);
+        return SQLITE_OK;
+    }
+    if (rc != SQLITE_ROW) return rc;
+    c->stream.distance = vFilterDistance(c, p);
+    c->stream.rowid = rowid;
+    return SQLITE_OK;
+}
+
+// top-k over the listed rows: the streaming setup prepares the query and opens the list
+// on the table, then every listed row goes through the heap
+static int vFilterRunTopK (sqlite3 *db, vFullScanCursor *c, vcursor_run_callback setup, const void *v1, int v1size) {
+    int rc = setup(db, c, v1, v1size);
+    if (rc != SQLITE_OK) return rc;
+
+    int64_t rowid = 0;
+    const uint8_t *p = NULL;
+    while ((rc = vFilterNextRow(c, &rowid, &p)) == SQLITE_ROW) {
+        float distance = vFilterDistance(c, p);
+        if (distance < c->distance[0]) vTopKReplaceWorst(c, distance, rowid);
+    }
+    // the rows are in the heap: let go of the table now, as the unfiltered scans do
+    vFilterClose(c);
+    return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
+}
+
 static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr, int argc, sqlite3_value **argv, const char *fname, vcursor_run_callback run_callback, vcursor_sort_callback sort_callback, vcursor_run_callback stream_callback, bool quantized) {
 
     vFullScanCursor *c = (vFullScanCursor *)cur;
@@ -2857,6 +3247,11 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
         c->stream.preload_ref = NULL;
     }
     memset(&c->stream, 0, sizeof(c->stream));
+    vFilterReset(c);
+
+    // a candidate list, when the plan has one, comes after the positional arguments
+    bool has_list = (idxNum & (VECTOR_IDX_LIST_IN | VECTOR_IDX_LIST_VALUE)) != 0;
+    sqlite3_value *list = has_list ? argv[--argc] : NULL;
 
     if (argc != 3 && argc != 4) {
         return sqlite_vtab_set_error(&vtab->base, "%s expects 3 or 4 arguments, but %d were provided", fname, argc);
@@ -2952,6 +3347,24 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
     }
 
     c->table = t_ctx;
+    if (has_list) {
+        int rc = vFilterCollect(c, list, (idxNum & VECTOR_IDX_LIST_IN) != 0);
+        if (rc != SQLITE_OK) {
+            if (vector_allocated) sqlite3_free((void *)vector);
+            return rc;
+        }
+        c->filter.active = true;
+        
+        // an empty list, or one of NULLs and values no rowid can equal, has no rows
+        if (c->filter.count == 0) {
+            if (vector_allocated) sqlite3_free((void *)vector);
+            c->stream.is_eof = 1;
+            c->row_index = 0;
+            c->row_count = 0;
+            return SQLITE_OK;
+        }
+    }
+    
     if (is_streaming) {
         int rc = stream_callback(vtab->db, c, vector, vsize);
         if (vector_allocated) sqlite3_free((void *)vector);
@@ -3001,7 +3414,7 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
     c->row_index = 0;
     c->row_count = k;
 
-    int rc = run_callback(vtab->db, c, vector, vsize);
+    int rc = (c->filter.active) ? vFilterRunTopK(vtab->db, c, stream_callback, vector, vsize) : run_callback(vtab->db, c, vector, vsize);
     if (vector_allocated) sqlite3_free((void *)vector);
     if (rc != SQLITE_OK) return rc;
     int count = sort_callback(c);
@@ -3018,7 +3431,10 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
 
 static int vFullScanConnect (sqlite3 *db, void *pAux, int argc, const char *const *argv, sqlite3_vtab **ppVtab, char **pzErr) {
     // https://www.sqlite.org/vtab.html#table_valued_functions
-    int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(tbl hidden, vector hidden, k hidden, memidx hidden, id, distance);");
+    // candidate: only the rowids listed in "candidate IN (...)" are scored (see
+    // xBestIndex). It reads as the row's rowid and is declared INTEGER, so a constraint
+    // SQLite applies itself compares and matches as the same one on rowid would.
+    int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(tbl hidden, vector hidden, k hidden, memidx hidden, id, distance, candidate INTEGER hidden);");
     if (rc != SQLITE_OK) return rc;
     
     vFullScan *vtab = (vFullScan *)sqlite3_malloc(sizeof(vFullScan));
@@ -3038,6 +3454,15 @@ static int vFullScanDisconnect (sqlite3_vtab *pVtab) {
     return SQLITE_OK;
 }
 
+// true when the host library can hand an IN list over whole (3.38.0 and later)
+static bool vtab_in_available (void) {
+    #ifdef VECTOR_HAVE_VTAB_IN
+    return sqlite3_libversion_number() >= 3038000;
+    #else
+    return false;
+    #endif
+}
+
 static int vFullScanBestIndex (sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo) {
     // With positional args to the table-valued function:
     //   3 args: f('tbl','col',vector)      → columns 0,1,2 constrained (streaming)
@@ -3046,11 +3471,34 @@ static int vFullScanBestIndex (sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo) 
     // Column 3 (MEMIDX) receives the actual k integer only with 4 args.
     // So top-k mode is determined by whether MEMIDX is constrained, not K.
     bool has_topk = false;
+    int max_argv = 0;
+    
+    // A candidate list: "candidate IN (...)" scores only the listed rowids, and k then
+    // counts among them. In streaming mode "rowid IN (...)" (or "id IN") is taken the same
+    // way, since the rows are the same whether the list is applied here or by SQLite.
+    // Only a list SQLite hands over whole is taken, never "rowid = ?" from a join.
+    int candidate = -1;             // usable EQ constraint on candidate
+    bool candidate_other = false;   // any other constraint on candidate
+    bool candidate_unusable = false;
+    int rowid_in = -1;              // usable rowid IN (...) that can be handed over whole
+    bool can_in = vtab_in_available();
 
     const struct sqlite3_index_constraint *pConstraint = pIdxInfo->aConstraint;
     for(int i=0; i<pIdxInfo->nConstraint; i++, pConstraint++){
+        if( pConstraint->iColumn == VECTOR_COLUMN_CANDIDATE ){
+            if( pConstraint->usable == 0 ) candidate_unusable = true;
+            else if( pConstraint->op == SQLITE_INDEX_CONSTRAINT_EQ && candidate < 0 ) candidate = i;
+            else candidate_other = true;
+            continue;
+        }
         if( pConstraint->usable == 0 ) continue;
         if( pConstraint->op != SQLITE_INDEX_CONSTRAINT_EQ ) continue;
+        #ifdef VECTOR_HAVE_VTAB_IN
+        if( (pConstraint->iColumn == -1 || pConstraint->iColumn == VECTOR_COLUMN_ROWID) && rowid_in < 0 && can_in && sqlite3_vtab_in(pIdxInfo, i, -1) ){
+            rowid_in = i;
+            continue;
+        }
+        #endif
         switch( pConstraint->iColumn ){
             case VECTOR_COLUMN_IDX:
                 pIdxInfo->aConstraintUsage[i].argvIndex = 1;
@@ -3070,6 +3518,32 @@ static int vFullScanBestIndex (sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo) 
                 pIdxInfo->aConstraintUsage[i].omit = 1;
                 break;
         }
+        int argv_index = pIdxInfo->aConstraintUsage[i].argvIndex;
+        if (argv_index > max_argv) max_argv = argv_index;
+    }
+
+    // the candidate constraint can be taken as an IN list handed over whole, or as one
+    // constant ("candidate IN (5)" reaches here as "candidate = 5")
+    int list = -1;
+    bool list_in = false;
+    #ifdef VECTOR_HAVE_VTAB_IN
+    if (candidate >= 0 && can_in) {
+        sqlite3_value *rhs = NULL;
+        if (sqlite3_vtab_in(pIdxInfo, candidate, -1)) { list = candidate; list_in = true; }
+        else if (sqlite3_vtab_rhs_value(pIdxInfo, candidate, &rhs) == SQLITE_OK) list = candidate;
+    }
+    #endif
+
+    if (has_topk) {
+        // with k, a candidate constraint SQLite applied after the top k would return other
+        // rows than the ones asked for, so it is taken here or the plan is refused
+        if (candidate_other || (candidate >= 0 && list < 0)) {
+            return sqlite_vtab_set_error(tab, "candidate takes a list, as candidate IN (...), or a single constant%s", can_in ? "" : "; SQLite 3.38.0 or later is required");
+        }
+        if (candidate_unusable && list < 0) return SQLITE_CONSTRAINT;
+    } else if (list < 0 && rowid_in >= 0) {
+        list = rowid_in;
+        list_in = true;
     }
 
     if (has_topk) {
@@ -3088,6 +3562,20 @@ static int vFullScanBestIndex (sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo) 
         pIdxInfo->estimatedCost = 1e8;
         pIdxInfo->estimatedRows = 100000;
         pIdxInfo->idxNum = 2;
+    }
+    
+    if (list >= 0) {
+        pIdxInfo->aConstraintUsage[list].argvIndex = max_argv + 1;
+        pIdxInfo->aConstraintUsage[list].omit = 1;
+        #ifdef VECTOR_HAVE_VTAB_IN
+        if (list_in) sqlite3_vtab_in(pIdxInfo, list, 1);
+        #endif
+        pIdxInfo->idxNum |= list_in ? VECTOR_IDX_LIST_IN : VECTOR_IDX_LIST_VALUE;
+        // fewer rows are read: prefer the plan that has the list
+        if (!has_topk) {
+            pIdxInfo->estimatedCost = 1e6;
+            pIdxInfo->estimatedRows = 1000;
+        }
     }
 
     return SQLITE_OK;
@@ -3111,6 +3599,7 @@ static int vFullScanCursorClose (sqlite3_vtab_cursor *cur){
     if (c->stream.turbo_norm_lut) sqlite3_free(c->stream.turbo_norm_lut);
     if (c->stream.vm) sqlite3_finalize(c->stream.vm);
     preload_index_release(c->stream.preload_ref);
+    vFilterReset(c);
     sqlite3_free(c);
     return SQLITE_OK;
 }
@@ -3120,6 +3609,9 @@ static int vFullScanCursorNext (sqlite3_vtab_cursor *cur){
 
     // non-streaming flow
     if (!c->is_streaming) { c->row_index++; return SQLITE_OK; }
+
+    // streaming flow over a candidate list
+    if (c->filter.active) return vFilterStreamNext(c);
 
     // streaming flow
     sqlite3_stmt *vm = c->stream.vm;
@@ -3333,7 +3825,7 @@ static int vFullScanCursorEof (sqlite3_vtab_cursor *cur){
 
 static int vFullScanCursorColumn (sqlite3_vtab_cursor *cur, sqlite3_context *context, int iCol) {
     vFullScanCursor *c = (vFullScanCursor *)cur;
-    if (iCol == VECTOR_COLUMN_ROWID) {
+    if (iCol == VECTOR_COLUMN_ROWID || iCol == VECTOR_COLUMN_CANDIDATE) {
         sqlite3_result_int64(context, (c->is_streaming) ? (sqlite3_int64)c->stream.rowid : (sqlite3_int64)c->rowids[c->row_index]);
     } else if (iCol == VECTOR_COLUMN_DISTANCE) {
         sqlite3_result_double(context, (c->is_streaming) ? c->stream.distance : c->distance[c->row_index]);
@@ -3772,17 +4264,25 @@ static int vStreamScanCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1
     c->stream.vsize = v1size;
     c->stream.vdim = dimension;
     
-    char prefix[STATIC_SQL_SIZE];
-    char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM %s\"%w\";", pk_name, col_name, schema_prefix(c->table->s_name, prefix), table_name);
-    if (!sql) {
-        sqlite3_free(v);
-        c->stream.vector = NULL;
-        return SQLITE_NOMEM;
-    }
-    
+    // a candidate list reads only the rows it names, through its own statement
+    char *sql = NULL;
     sqlite3_stmt *vm = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
-    if (rc != SQLITE_OK) goto cleanup;
+    int rc = SQLITE_OK;
+    if (c->filter.active) {
+        rc = vFilterOpenRows(db, c);
+        if (rc != SQLITE_OK) goto cleanup;
+    } else {
+        char prefix[STATIC_SQL_SIZE];
+        sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM %s\"%w\";", pk_name, col_name, schema_prefix(c->table->s_name, prefix), table_name);
+        if (!sql) {
+            sqlite3_free(v);
+            c->stream.vector = NULL;
+            return SQLITE_NOMEM;
+        }
+        
+        rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
+        if (rc != SQLITE_OK) goto cleanup;
+    }
     
     // compute distance function
     vector_distance vd = c->table->options.v_distance;
@@ -3858,6 +4358,7 @@ static int vStreamTurboCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
         }
     }
 
+    const size_t turbo_stride = sizeof(int64_t) + sizeof(float) + turbo_bytes_for_dim(dim, bits);
     preload_index *idx = preload_index_acquire(c->table);
     if (idx) {
         c->stream.preload_ref = idx;
@@ -3865,8 +4366,12 @@ static int vStreamTurboCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
         c->stream.data = idx->data;
         c->stream.dcounter = idx->counter;
         c->stream.data_bytes = idx->bytes;
+        if (c->filter.active) return vFilterOpenMemory(c, idx, turbo_stride);
         return SQLITE_OK;
     }
+    
+    // the scratch above is freed with the cursor if opening the list fails
+    if (c->filter.active) return vFilterOpenChunks(db, c, turbo_stride);
 
     char sql[STATIC_SQL_SIZE];
     generate_select_quant_table(c->table->s_name, c->table->t_name, c->table->c_name, sql);
@@ -3950,6 +4455,7 @@ static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
     c->stream.distance_fn = distance_fn;
     
     // check if quant representation was preloaded
+    const size_t quant_stride = sizeof(int64_t) + (size_t)c->stream.vsize;
     preload_index *idx = preload_index_acquire(c->table);
     if (idx) {
         c->stream.preload_ref = idx;
@@ -3957,8 +4463,12 @@ static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
         c->stream.data = idx->data;
         c->stream.dcounter = idx->counter;
         c->stream.data_bytes = idx->bytes;
+        if (c->filter.active) return vFilterOpenMemory(c, idx, quant_stride);
         return SQLITE_OK;
     }
+    
+    // the quantized query above is freed with the cursor if opening the list fails
+    if (c->filter.active) return vFilterOpenChunks(db, c, quant_stride);
     
     char sql[STATIC_SQL_SIZE];
     generate_select_quant_table(c->table->s_name, c->table->t_name, c->table->c_name, sql);

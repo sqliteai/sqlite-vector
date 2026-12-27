@@ -16,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   read or write the table, `vector_quantize_cleanup()` included, refuse an entry whose file
   was detached or replaced. Without `sourcedb` nothing changes, and no index needs
   rebuilding.
+- **`WHERE candidate IN (...)` on both scans scores only the rows a list names**, and `k`
+  then counts among them. A `WHERE` on the rowid still filters the `k` rows already chosen.
+  Only the listed rows are read, so on 1,000,000 rows of 384 dimensions a list of 1% takes
+  the exact `FLOAT32` scan from 731 to 11 ms. With `k` this needs SQLite 3.38.0 or later at
+  run time. No existing query changes, and no index needs rebuilding.
 
 ## [1.2.1] - 2026-12-31
 
