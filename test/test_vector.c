@@ -1281,6 +1281,341 @@ static void test_malformed_input(sqlite3 *db) {
     }
 }
 
+/* ---------- Test: a table in an attached database (sourcedb) ---------- */
+
+/*
+ * A program that keeps one connection and attaches one database after another under
+ * the same name runs vector_init() with sourcedb=<name> after each ATTACH. Every
+ * statement for that table then names the database, and each vector_init() reads the
+ * table and its quantization metadata again, since the name now points at another file.
+ */
+
+#define SOURCEDB_OPTS "type=f32,dimension=4,distance=L2"
+
+static void sourcedb_vector(int i, float mul, float out[4]) {
+    for (int j = 0; j < 4; ++j) out[j] = mul * (float)sin(0.7 * i + 1.3 * j + 0.5);
+}
+
+/* Writes table docs(id, v) with n vectors scaled by mul into its own file, on a
+   connection where that file is main. With quantize_opts the extension is loaded and
+   the column quantized; without it the file never sees the extension. */
+static int sourcedb_make(const char *path, const char *create, float mul, int n, const char *quantize_opts) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    char sql[512];
+    int ok = 0;
+
+    unlink(path);
+    if (sqlite3_open(path, &db) != SQLITE_OK) goto done;
+    if (quantize_opts && sqlite3_vector_init(db, NULL, NULL) != SQLITE_OK) goto done;
+    if (exec_sql(db, create) != SQLITE_OK) goto done;
+    if (sqlite3_prepare_v2(db, "INSERT INTO docs (id, v) VALUES (?1, ?2);", -1, &stmt, NULL) != SQLITE_OK) goto done;
+    for (int i = 0; i < n; ++i) {
+        float v[4];
+        sourcedb_vector(i, mul, v);
+        sqlite3_reset(stmt);
+        sqlite3_bind_int(stmt, 1, i + 1);
+        sqlite3_bind_blob(stmt, 2, v, (int)sizeof(v), SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_DONE) goto done;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    if (quantize_opts) {
+        if (exec_sql(db, "SELECT vector_init('docs', 'v', '" SOURCEDB_OPTS "');") != SQLITE_OK) goto done;
+        snprintf(sql, sizeof(sql), "SELECT vector_quantize('docs', 'v', '%s');", quantize_opts);
+        if (exec_sql(db, sql) != SQLITE_OK) goto done;
+    }
+    ok = 1;
+
+done:
+    if (stmt) sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return ok ? 0 : -1;
+}
+
+/* The answer the file gives on a connection of its own, where docs is in main. */
+static int sourcedb_reference(const char *path, const char *sql, const float *q, scan_result *r) {
+    sqlite3 *db = NULL;
+    memset(r, 0, sizeof(*r));
+    int rc = sqlite3_open(path, &db);
+    if (rc == SQLITE_OK) rc = sqlite3_vector_init(db, NULL, NULL);
+    if (rc == SQLITE_OK) rc = exec_sql(db, "SELECT vector_init('docs', 'v', '" SOURCEDB_OPTS "');");
+    if (rc == SQLITE_OK) rc = exec_bound_scan_sql(db, sql, q, 4, r);
+    sqlite3_close(db);
+    return rc;
+}
+
+static int sourcedb_same(const scan_result *a, const scan_result *b) {
+    if (a->count == 0 || a->count != b->count) return 0;
+    for (int i = 0; i < a->count && i < 64; ++i) {
+        if (a->ids[i] != b->ids[i]) return 0;
+        if (fabs(a->distances[i] - b->distances[i]) > 1e-9) return 0;
+    }
+    return 1;
+}
+
+static int sourcedb_attach(sqlite3 *db, const char *path, int readonly) {
+    char sql[512];
+    if (readonly) snprintf(sql, sizeof(sql), "ATTACH 'file:%s?mode=ro' AS extdb;", path);
+    else snprintf(sql, sizeof(sql), "ATTACH '%s' AS extdb;", path);
+    return exec_sql(db, sql);
+}
+
+static int sourcedb_init(sqlite3 *db) {
+    return sqlite3_exec(db, "SELECT vector_init('docs', 'v', '" SOURCEDB_OPTS ",sourcedb=extdb');", NULL, NULL, NULL);
+}
+
+static int sourcedb_scan(sqlite3 *db, const char *sql, const float *q, scan_result *r) {
+    memset(r, 0, sizeof(*r));
+    return exec_bound_scan_sql(db, sql, q, 4, r);
+}
+
+/* Leaves a scan finished (how 0), reset after one row (1) or open after one row (2),
+   then tries DETACH while the statement still exists. */
+static int sourcedb_detach_after(sqlite3 *db, const char *sql, const float *q, int how, char *err, size_t errsize) {
+    sqlite3_stmt *stmt = NULL;
+    if (err && errsize) err[0] = 0;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_blob(stmt, 1, q, 4 * (int)sizeof(float), SQLITE_STATIC);
+    if (how == 0) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {}
+    } else {
+        rc = sqlite3_step(stmt);
+        if (how == 1) sqlite3_reset(stmt);
+    }
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return rc;
+    }
+    char *msg = NULL;
+    rc = sqlite3_exec(db, "DETACH extdb;", NULL, NULL, &msg);
+    if (msg && err) snprintf(err, errsize, "%s", msg);
+    sqlite3_free(msg);
+    sqlite3_finalize(stmt);
+    return rc;
+}
+
+static sqlite3_int64 sourcedb_count(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    sqlite3_int64 value = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) value = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+static sqlite3 *sourcedb_open(void) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, NULL) != SQLITE_OK) return NULL;
+    if (sqlite3_vector_init(db, NULL, NULL) != SQLITE_OK) { sqlite3_close(db); return NULL; }
+    return db;
+}
+
+static void test_sourcedb(void) {
+    printf("\n=== Attached database (sourcedb) ===\n");
+
+    const char *docs = "CREATE TABLE docs (id INTEGER PRIMARY KEY, v BLOB);";
+    const char *full = "SELECT id, distance FROM vector_full_scan('docs', 'v', ?1, 5);";
+    const char *fstream = "SELECT id, distance FROM vector_full_scan('docs', 'v', ?1) ORDER BY distance, id LIMIT 5;";
+    const char *quant = "SELECT id, distance FROM vector_quantize_scan('docs', 'v', ?1, 5);";
+    const char *qstream = "SELECT id, distance FROM vector_quantize_scan('docs', 'v', ?1) ORDER BY distance, id LIMIT 5;";
+    const float q[4] = {0.3f, -0.2f, 0.5f, 0.1f};
+
+    char a[256], b[256], plain[256], wr[256], fresh[256], turbo[256], onebit[256];
+    long pid = (long)getpid();
+    snprintf(a, sizeof(a), "/tmp/sqlite_vector_sourcedb_a_%ld.db", pid);
+    snprintf(b, sizeof(b), "/tmp/sqlite_vector_sourcedb_b_%ld.db", pid);
+    snprintf(plain, sizeof(plain), "/tmp/sqlite_vector_sourcedb_plain_%ld.db", pid);
+    snprintf(wr, sizeof(wr), "/tmp/sqlite_vector_sourcedb_wr_%ld.db", pid);
+    snprintf(fresh, sizeof(fresh), "/tmp/sqlite_vector_sourcedb_fresh_%ld.db", pid);
+    snprintf(turbo, sizeof(turbo), "/tmp/sqlite_vector_sourcedb_turbo_%ld.db", pid);
+    snprintf(onebit, sizeof(onebit), "/tmp/sqlite_vector_sourcedb_1bit_%ld.db", pid);
+
+    /* A and B hold the same directions, B ten times longer: INT8 gives each its own scale */
+    ASSERT(sourcedb_make(a, docs, 1.0f, 40, "qtype=INT8") == 0, "sourcedb: database A made and quantized as INT8");
+    ASSERT(sourcedb_make(b, docs, 10.0f, 40, "qtype=INT8") == 0, "sourcedb: database B made with ten times the range");
+    ASSERT(sourcedb_make(plain, docs, 1.0f, 40, NULL) == 0, "sourcedb: database made without the extension");
+    ASSERT(sourcedb_make(fresh, docs, 1.0f, 40, NULL) == 0, "sourcedb: database to quantize through the attachment");
+    ASSERT(sourcedb_make(turbo, docs, 1.0f, 40, "qtype=TURBO") == 0, "sourcedb: database quantized as TURBO");
+    ASSERT(sourcedb_make(onebit, docs, 1.0f, 40, "qtype=1BIT") == 0, "sourcedb: database quantized as 1BIT");
+    ASSERT(sourcedb_make(wr, "CREATE TABLE docs (id INTEGER PRIMARY KEY, v BLOB) WITHOUT ROWID;", 1.0f, 40, NULL) == 0,
+           "sourcedb: WITHOUT ROWID database made");
+
+    scan_result ra_full, ra_fstream, ra_quant, ra_qstream, rb_full, rb_quant, rb_qstream, rt_quant, ro_quant;
+    ASSERT(sourcedb_reference(a, full, q, &ra_full) == SQLITE_OK && ra_full.count == 5, "sourcedb: A answers a full scan on its own");
+    sourcedb_reference(a, fstream, q, &ra_fstream);
+    sourcedb_reference(a, quant, q, &ra_quant);
+    sourcedb_reference(a, qstream, q, &ra_qstream);
+    sourcedb_reference(b, full, q, &rb_full);
+    sourcedb_reference(b, quant, q, &rb_quant);
+    sourcedb_reference(b, qstream, q, &rb_qstream);
+    sourcedb_reference(turbo, quant, q, &rt_quant);
+    sourcedb_reference(onebit, quant, q, &ro_quant);
+    ASSERT(ra_quant.count == 5 && rb_quant.count == 5 && !sourcedb_same(&ra_quant, &rb_quant),
+           "sourcedb: A and B give different INT8 answers, so a stale scale shows");
+
+    sqlite3 *db = sourcedb_open();
+    ASSERT(db != NULL, "sourcedb: connection with an in-memory main opens");
+    if (!db) return;
+
+    scan_result r;
+    char err[256];
+
+    /* the table exists only in the attached database */
+    sourcedb_attach(db, a, 0);
+    ASSERT(sourcedb_init(db) == SQLITE_OK, "sourcedb: vector_init finds a table that exists only in extdb");
+    ASSERT(sourcedb_scan(db, full, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_full), "sourcedb: full scan top-k reads extdb");
+    ASSERT(sourcedb_scan(db, fstream, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_fstream), "sourcedb: streaming full scan reads extdb");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_quant), "sourcedb: INT8 scan uses A's own scale and offset");
+    ASSERT(sourcedb_scan(db, qstream, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_qstream), "sourcedb: streaming INT8 scan reads extdb");
+    ASSERT(sourcedb_count(db, "SELECT count(*) FROM main.sqlite_master WHERE name LIKE 'vector0_%';") == 0 &&
+           sourcedb_count(db, "SELECT count(*) FROM main._sqliteai_vector;") == 0,
+           "sourcedb: nothing is written to main");
+
+    /* another file under the same name */
+    ASSERT(exec_sql(db, "DETACH extdb;") == SQLITE_OK, "sourcedb: DETACH after finished scans");
+    sourcedb_attach(db, b, 0);
+    ASSERT(sourcedb_init(db) == SQLITE_OK, "sourcedb: vector_init again after attaching B");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &rb_quant), "sourcedb: INT8 scan of B uses B's scale, not A's");
+    ASSERT(sourcedb_scan(db, qstream, q, &r) == SQLITE_OK && sourcedb_same(&r, &rb_qstream), "sourcedb: streaming INT8 scan of B uses B's scale");
+    ASSERT(sourcedb_scan(db, full, q, &r) == SQLITE_OK && sourcedb_same(&r, &rb_full), "sourcedb: full scan reads B");
+
+    /* a preloaded copy belongs to the file it was read from */
+    ASSERT(exec_sql(db, "SELECT vector_quantize_preload('docs', 'v');") == SQLITE_OK, "sourcedb: preload B");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &rb_quant), "sourcedb: preloaded scan of B");
+    ASSERT(sourcedb_count(db, "SELECT vector_quantize_memory('docs', 'v');") > 0, "sourcedb: vector_quantize_memory reads extdb");
+    exec_sql(db, "DETACH extdb;");
+    sourcedb_attach(db, a, 0);
+    ASSERT(sourcedb_init(db) == SQLITE_OK, "sourcedb: vector_init after attaching A again");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_quant), "sourcedb: B's preloaded copy is dropped");
+    ASSERT(sourcedb_scan(db, qstream, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_qstream), "sourcedb: streaming scan does not use B's copy");
+
+    /* a scan after a new ATTACH without vector_init is refused, not answered with A's metadata */
+    exec_sql(db, "DETACH extdb;");
+    sourcedb_attach(db, b, 0);
+    ASSERT(sourcedb_scan(db, quant, q, &r) != SQLITE_OK, "sourcedb: scan of a new file before vector_init is refused");
+    ASSERT(sourcedb_scan(db, full, q, &r) != SQLITE_OK, "sourcedb: full scan of a new file before vector_init is refused");
+    ASSERT(sourcedb_init(db) == SQLITE_OK && sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &rb_quant),
+           "sourcedb: vector_init makes the new file usable");
+    exec_sql(db, "DETACH extdb;");
+    ASSERT(sourcedb_scan(db, quant, q, &r) != SQLITE_OK, "sourcedb: scan after DETACH is refused");
+
+    /* scans let go of the attached database */
+    {
+        const char *stream_sqls[] = {
+            "SELECT id, distance FROM vector_full_scan('docs', 'v', ?1);",
+            "SELECT id, distance FROM vector_full_scan('docs', 'v', ?1) LIMIT 2;",
+            "SELECT id, distance FROM vector_quantize_scan('docs', 'v', ?1);",
+            "SELECT id, distance FROM vector_quantize_scan('docs', 'v', ?1) LIMIT 2;",
+            "SELECT id, distance FROM vector_quantize_scan('docs', 'v', ?1, 3);",
+        };
+        const char *names[] = {"full scan", "full scan with LIMIT", "INT8 scan", "INT8 scan with LIMIT", "INT8 top-k scan"};
+        char msg[256];
+        for (int i = 0; i < 5; ++i) {
+            sourcedb_attach(db, a, 0);
+            sourcedb_init(db);
+            snprintf(msg, sizeof(msg), "sourcedb: DETACH after a finished %s", names[i]);
+            ASSERT(sourcedb_detach_after(db, stream_sqls[i], q, 0, err, sizeof(err)) == SQLITE_OK, msg);
+
+            sourcedb_attach(db, a, 0);
+            sourcedb_init(db);
+            snprintf(msg, sizeof(msg), "sourcedb: DETACH after a %s reset part way", names[i]);
+            ASSERT(sourcedb_detach_after(db, stream_sqls[i], q, 1, err, sizeof(err)) == SQLITE_OK, msg);
+        }
+        /* a statement still part way through holds the database, as with any table */
+        sourcedb_attach(db, a, 0);
+        sourcedb_init(db);
+        int rc = sourcedb_detach_after(db, stream_sqls[0], q, 2, err, sizeof(err));
+        ASSERT(rc != SQLITE_OK && strstr(err, "locked") != NULL, "sourcedb: DETACH is refused while a streaming scan is part way");
+        exec_sql(db, "DETACH extdb;");
+    }
+
+    /* read-only */
+    ASSERT(sourcedb_attach(db, a, 1) == SQLITE_OK, "sourcedb: A attached read-only");
+    ASSERT(sourcedb_init(db) == SQLITE_OK, "sourcedb: vector_init on a read-only attachment");
+    ASSERT(sourcedb_scan(db, full, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_full), "sourcedb: read-only full scan");
+    ASSERT(sourcedb_scan(db, fstream, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_fstream), "sourcedb: read-only streaming full scan");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_quant), "sourcedb: read-only INT8 scan");
+    ASSERT(sourcedb_scan(db, qstream, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_qstream), "sourcedb: read-only streaming INT8 scan");
+    ASSERT(exec_sql(db, "SELECT vector_quantize_preload('docs', 'v');") == SQLITE_OK, "sourcedb: read-only preload");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_quant), "sourcedb: read-only preloaded scan");
+    ASSERT(sqlite3_exec(db, "SELECT vector_quantize('docs', 'v');", NULL, NULL, NULL) != SQLITE_OK, "sourcedb: vector_quantize on a read-only attachment fails");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_quant), "sourcedb: the index is intact after the failed vector_quantize");
+    exec_sql(db, "DETACH extdb;");
+
+    /* a database the extension never touched: no _sqliteai_vector in it */
+    ASSERT(sourcedb_attach(db, plain, 1) == SQLITE_OK, "sourcedb: database without metadata attached read-only");
+    ASSERT(sourcedb_init(db) == SQLITE_OK, "sourcedb: vector_init without a metadata table");
+    ASSERT(sourcedb_scan(db, full, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_full), "sourcedb: full scan without a metadata table");
+    exec_sql(db, "DETACH extdb;");
+
+    /* WITHOUT ROWID: the primary key is read from extdb's schema */
+    sourcedb_attach(db, wr, 1);
+    ASSERT(sourcedb_init(db) == SQLITE_OK, "sourcedb: vector_init on a WITHOUT ROWID table in extdb");
+    ASSERT(sourcedb_scan(db, full, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_full), "sourcedb: WITHOUT ROWID full scan");
+    exec_sql(db, "DETACH extdb;");
+
+    /* TURBO and 1BIT */
+    sourcedb_attach(db, turbo, 0);
+    ASSERT(sourcedb_init(db) == SQLITE_OK && sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &rt_quant),
+           "sourcedb: TURBO scan reads extdb");
+    exec_sql(db, "DETACH extdb;");
+    sourcedb_attach(db, onebit, 0);
+    ASSERT(sourcedb_init(db) == SQLITE_OK && sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &ro_quant),
+           "sourcedb: 1BIT scan after a TURBO one uses 1BIT");
+    exec_sql(db, "DETACH extdb;");
+
+    /* quantizing through the attachment writes into it */
+    sourcedb_attach(db, fresh, 0);
+    sourcedb_init(db);
+    ASSERT(exec_sql(db, "SELECT vector_quantize('docs', 'v', 'qtype=INT8');") == SQLITE_OK, "sourcedb: vector_quantize through the attachment");
+    ASSERT(sourcedb_count(db, "SELECT count(*) FROM extdb.sqlite_master WHERE name = 'vector0_docs_v';") == 1 &&
+           sourcedb_count(db, "SELECT count(*) FROM extdb._sqliteai_vector WHERE tblname = 'docs';") > 0,
+           "sourcedb: the index and its metadata are in extdb");
+    ASSERT(sourcedb_count(db, "SELECT count(*) FROM main.sqlite_master WHERE name LIKE 'vector0_%';") == 0 &&
+           sourcedb_count(db, "SELECT count(*) FROM main._sqliteai_vector;") == 0,
+           "sourcedb: and not in main");
+    ASSERT(sourcedb_scan(db, quant, q, &r) == SQLITE_OK && sourcedb_same(&r, &ra_quant), "sourcedb: scan of the new index matches A");
+    exec_sql(db, "SELECT vector_quantize_cleanup('docs', 'v');");
+    ASSERT(sourcedb_count(db, "SELECT count(*) FROM extdb.sqlite_master WHERE name = 'vector0_docs_v';") == 0,
+           "sourcedb: vector_quantize_cleanup drops the index in extdb");
+    exec_sql(db, "DETACH extdb;");
+
+    /* a name that is not attached */
+    ASSERT(sqlite3_exec(db, "SELECT vector_init('docs', 'v', '" SOURCEDB_OPTS ",sourcedb=nosuch');", NULL, NULL, NULL) != SQLITE_OK,
+           "sourcedb: a database that is not attached is refused");
+    sqlite3_close(db);
+
+    /* the same table name in main and in extdb is one entry, bound to one database */
+    {
+        const char *exact = "INSERT INTO docs (id, v) VALUES (999, ?1);";
+        for (int order = 0; order < 2; ++order) {
+            sqlite3 *db2 = sourcedb_open();
+            sqlite3_stmt *stmt = NULL;
+            exec_sql(db2, docs);
+            sqlite3_prepare_v2(db2, exact, -1, &stmt, NULL);
+            sqlite3_bind_blob(stmt, 1, q, (int)sizeof(q), SQLITE_STATIC);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+            sourcedb_attach(db2, a, 1);
+
+            const char *main_init = "SELECT vector_init('docs', 'v', '" SOURCEDB_OPTS "');";
+            int first = (order == 0) ? sqlite3_exec(db2, main_init, NULL, NULL, NULL) : sourcedb_init(db2);
+            int second = (order == 0) ? sourcedb_init(db2) : sqlite3_exec(db2, main_init, NULL, NULL, NULL);
+            ASSERT(first == SQLITE_OK && second != SQLITE_OK,
+                   order == 0 ? "sourcedb: main's docs initialized, extdb's docs refused" : "sourcedb: extdb's docs initialized, main's docs refused");
+
+            sourcedb_scan(db2, full, q, &r);
+            if (order == 0) ASSERT(r.count == 1 && r.ids[0] == 999, "sourcedb: the scan reads main, where the entry is bound");
+            else ASSERT(sourcedb_same(&r, &ra_full), "sourcedb: the scan reads extdb, where the entry is bound");
+            sqlite3_close(db2);
+        }
+    }
+
+    unlink(a); unlink(b); unlink(plain); unlink(wr); unlink(fresh); unlink(turbo); unlink(onebit);
+}
+
 /* ---------- Main ---------- */
 
 int main(void) {
@@ -1494,6 +1829,9 @@ int main(void) {
 
     /* 6. malformed input and failure paths */
     test_malformed_input(db);
+
+    /* 7. a table in an attached database */
+    test_sourcedb();
 
 
     sqlite3_close(db);
