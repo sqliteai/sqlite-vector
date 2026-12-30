@@ -376,8 +376,9 @@ float float16_distance_dot_rvv (const void *v1, const void *v2, int n) {
 
         // Try to find infinite values, if there are any, exit early
         vuint64m4_t p_class = __riscv_vfclass_v_u64m4(vprod, vl);
-        vbool16_t inf_pos = __riscv_vmsne_vx_u64m4_b16_m(not_nan, __riscv_vand_vx_u64m4_m(not_nan, p_class, 0x80u, vl), 0u, vl);
-        vbool16_t inf_neg = __riscv_vmsne_vx_u64m4_b16_m(not_nan, __riscv_vand_vx_u64m4_m(not_nan, p_class, 0x01u, vl), 0u, vl);
+        vbool16_t zero_mask = __riscv_vmclr_m_b16(vl);
+        vbool16_t inf_pos = __riscv_vmsne_vx_u64m4_b16_mu(not_nan, zero_mask, __riscv_vand_vx_u64m4(p_class, 0x80u, vl), 0u, vl);
+        vbool16_t inf_neg = __riscv_vmsne_vx_u64m4_b16_mu(not_nan, zero_mask, __riscv_vand_vx_u64m4(p_class, 0x01u, vl), 0u, vl);
         long first_pos = __riscv_vfirst_m_b16(inf_pos, vl);
         long first_neg = __riscv_vfirst_m_b16(inf_neg, vl);
         if (first_pos >= 0 || first_neg >= 0) {
