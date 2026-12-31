@@ -2120,6 +2120,69 @@ static void test_candidate_filter(sqlite3 *db) {
     ASSERT(open_stmt_count(db) == 0, "candidate: no open statements after the candidate tests");
 }
 
+/* ---------- Test: a candidate list on a table in an attached database ---------- */
+
+/*
+ * candidate reads the rows and chunks it names through its own statements; with sourcedb
+ * they name the attached database. main holds a table of the same name, with its own
+ * quantized index and metadata and other rows, so a statement that read main would
+ * answer from it.
+ */
+static void test_candidate_sourcedb(void) {
+    printf("\n=== Candidate list on an attached database ===\n");
+
+    const char *docs = "CREATE TABLE docs (id INTEGER PRIMARY KEY, v BLOB);";
+    const float q[4] = {0.3f, -0.2f, 0.5f, 0.1f};
+    char ext[256], mainf[256], sql[512], msg[256];
+    long pid = (long)getpid();
+    snprintf(ext, sizeof(ext), "/tmp/sqlite_vector_cs_ext_%ld.db", pid);
+    snprintf(mainf, sizeof(mainf), "/tmp/sqlite_vector_cs_main_%ld.db", pid);
+
+    /* several chunks in each index; main's rows are other vectors, and 20 more of them */
+    ASSERT(sourcedb_make(ext, docs, 1.0f, 40, "qtype=INT8,max_memory=300") == 0, "candidate sourcedb: attached database made");
+    ASSERT(sourcedb_make(mainf, docs, -3.0f, 60, "qtype=INT8,max_memory=300") == 0, "candidate sourcedb: main database made, other rows");
+
+    sqlite3 *db = NULL;
+    sqlite3_open(mainf, &db);
+    sqlite3_vector_init(db, NULL, NULL);
+    sourcedb_attach(db, ext, 0);
+    ASSERT(sourcedb_init(db) == SQLITE_OK, "candidate sourcedb: vector_init with sourcedb while main has a docs table");
+
+    const char *lists[] = {
+        "(2, 39, 45, 58)",                  /* a short list read row by row, two rows only main has */
+        "(5, 6, 7, 8, 9, 10, 41, 42)",      /* a dense one read as a range */
+        "(17)",                             /* one value */
+    };
+    const char *list_names[] = {"a short list", "a dense list", "one value"};
+    const char *forms[] = {
+        "SELECT id, distance FROM %s('docs', 'v', ?1, 3) WHERE candidate IN %s;",
+        "SELECT id, distance FROM %s('docs', 'v', ?1) WHERE candidate IN %s ORDER BY distance, id;",
+    };
+    const char *form_names[] = {"top-3", "streaming"};
+    for (int mode = 0; mode < 3; ++mode) {
+        const char *fn = mode == 0 ? "vector_full_scan" : "vector_quantize_scan";
+        const char *mode_name = mode == 0 ? "full scan" : mode == 1 ? "INT8 on disk" : "INT8 preloaded";
+        if (mode == 2) ASSERT(exec_sql(db, "SELECT vector_quantize_preload('docs', 'v');") == SQLITE_OK, "candidate sourcedb: preload from extdb");
+        for (int l = 0; l < 3; ++l) {
+            for (int f = 0; f < 2; ++f) {
+                scan_result want, got;
+                snprintf(sql, sizeof(sql), forms[f], fn, lists[l]);
+                int rc = sourcedb_reference(ext, sql, q, &want);
+                snprintf(msg, sizeof(msg), "candidate sourcedb: %s, %s over %s reads extdb", mode_name, form_names[f], list_names[l]);
+                ASSERT(rc == SQLITE_OK && sourcedb_scan(db, sql, q, &got) == SQLITE_OK && sourcedb_same(&got, &want), msg);
+            }
+        }
+    }
+
+    /* once the attached database is gone, main's table of the same name is not read instead */
+    scan_result none;
+    exec_sql(db, "DETACH extdb;");
+    ASSERT(sourcedb_scan(db, "SELECT id, distance FROM vector_full_scan('docs', 'v', ?1, 3) WHERE candidate IN (2, 39, 45, 58);", q, &none) != SQLITE_OK,
+           "candidate sourcedb: after DETACH the list is refused, not read from main");
+    sqlite3_close(db);
+    unlink(ext); unlink(mainf);
+}
+
 /* ---------- Main ---------- */
 
 int main(void) {
@@ -2339,6 +2402,9 @@ int main(void) {
 
     /* 8. a candidate list scored before the top k */
     test_candidate_filter(db);
+
+    /* 9. a candidate list on a table in an attached database */
+    test_candidate_sourcedb();
 
 
     sqlite3_close(db);

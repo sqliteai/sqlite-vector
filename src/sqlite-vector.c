@@ -2992,9 +2992,10 @@ static int vFilterOpenRows (sqlite3 *db, vFullScanCursor *c) {
     uint64_t span = (uint64_t)last - (uint64_t)first;
     bool lookup = ((uint64_t)c->filter.count * FILTER_LOOKUP_COST) <= span;
 
+    char prefix[STATIC_SQL_SIZE];
     char *sql = lookup
-        ? sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\" WHERE \"%w\" = ?1;", t->pk_name, t->c_name, t->t_name, t->pk_name)
-        : sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\" WHERE \"%w\" BETWEEN ?1 AND ?2;", t->pk_name, t->c_name, t->t_name, t->pk_name);
+        ? sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM %s\"%w\" WHERE \"%w\" = ?1;", t->pk_name, t->c_name, schema_prefix(t->s_name, prefix), t->t_name, t->pk_name)
+        : sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM %s\"%w\" WHERE \"%w\" BETWEEN ?1 AND ?2;", t->pk_name, t->c_name, schema_prefix(t->s_name, prefix), t->t_name, t->pk_name);
     if (!sql) return SQLITE_NOMEM;
     int rc = sqlite3_prepare_v2(db, sql, -1, &c->filter.vm, NULL);
     sqlite3_free(sql);
@@ -3014,13 +3015,14 @@ static int vFilterOpenRows (sqlite3 *db, vFullScanCursor *c) {
 // when its [rowid1, rowid2] holds a listed rowid
 static int vFilterOpenChunks (sqlite3 *db, vFullScanCursor *c, size_t stride) {
     const table_context *t = c->table;
-    char *sql = sqlite3_mprintf("SELECT rowid, rowid1, rowid2, counter FROM \"vector0_%w_%w\" WHERE rowid2 >= ?1 AND rowid1 <= ?2;", t->t_name, t->c_name);
+    char prefix[STATIC_SQL_SIZE];
+    char *sql = sqlite3_mprintf("SELECT rowid, rowid1, rowid2, counter FROM %s\"vector0_%w_%w\" WHERE rowid2 >= ?1 AND rowid1 <= ?2;", schema_prefix(t->s_name, prefix), t->t_name, t->c_name);
     if (!sql) return SQLITE_NOMEM;
     int rc = sqlite3_prepare_v2(db, sql, -1, &c->filter.vm, NULL);
     sqlite3_free(sql);
     if (rc != SQLITE_OK) return rc;
 
-    sql = sqlite3_mprintf("SELECT data FROM \"vector0_%w_%w\" WHERE rowid = ?1;", t->t_name, t->c_name);
+    sql = sqlite3_mprintf("SELECT data FROM %s\"vector0_%w_%w\" WHERE rowid = ?1;", schema_prefix(t->s_name, prefix), t->t_name, t->c_name);
     if (!sql) return SQLITE_NOMEM;
     rc = sqlite3_prepare_v2(db, sql, -1, &c->filter.vm_data, NULL);
     sqlite3_free(sql);
