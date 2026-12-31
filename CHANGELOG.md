@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.2.1] - 2026-12-31
+
+No API changed and no index needs rebuilding. The fixes concern RISC-V builds with the
+vector extension only; the other backends return the same results as before.
+
+### Changed
+
+- **The AVX2 `FLOAT16` and `BFLOAT16` L1 and L2 kernels check eight lanes at once for
+  mismatched infinities** instead of one at a time. Results are unchanged. (#68)
+
+### Fixed
+
+- **The RISC-V (RVV) distance kernels could return `NaN` or wrong distances** when the
+  dimension was not a multiple of the vector register length. Inactive lanes of the
+  accumulators were not preserved, and the integer kernels zeroed only the first lane,
+  before a sum over every lane. GCC 13.3 ignores the tail policy on one of the intrinsics
+  used and still gives wrong `FLOAT32` results; GCC 14.2 and Clang 19 are reported good.
+  (#66, #67)
+- **The RVV Hamming distance on `BIT` vectors was wrong**: it read one byte in eight and
+  could read past the end of short vectors. (#67)
+
 ## [1.2.0] - 2026-11-01
 
 A read-through of the sources, followed by a security review of all of `src/`, turned up
