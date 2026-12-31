@@ -1781,6 +1781,94 @@ static void cf_check_scan(sqlite3 *db, const char *fn, const char *tbl, const ch
     }
 }
 
+/* steps a prepared statement once with ?1 the query and ?2 one value, then resets it */
+typedef struct { int type; sqlite3_int64 i; double d; const char *t; } cf_value;
+static const cf_value cf_values[] = {
+    {SQLITE_INTEGER, 42, 0, NULL}, {SQLITE_INTEGER, 17, 0, NULL}, {SQLITE_NULL, 0, 0, NULL},
+    {SQLITE_TEXT, 0, 0, "3"}, {SQLITE_FLOAT, 0, 4.0, NULL}, {SQLITE_FLOAT, 0, 4.5, NULL},
+    {SQLITE_INTEGER, 205, 0, NULL}, {SQLITE_INTEGER, 999, 0, NULL},
+};
+static const int cf_value_rows[] = {1, 1, 0, 1, 1, 0, 0, 0};   /* rows each matches */
+#define CF_NVALUES 8
+
+static int cf_run_bound(sqlite3_stmt *stmt, const float *q, const cf_value *v, cf_result *r) {
+    int rc;
+    memset(r, 0, sizeof(*r));
+    sqlite3_reset(stmt);
+    sqlite3_bind_blob(stmt, 1, q, CF_DIM * (int)sizeof(float), SQLITE_STATIC);
+    switch (v->type) {
+        case SQLITE_INTEGER: sqlite3_bind_int64(stmt, 2, v->i); break;
+        case SQLITE_FLOAT: sqlite3_bind_double(stmt, 2, v->d); break;
+        case SQLITE_TEXT: sqlite3_bind_text(stmt, 2, v->t, -1, SQLITE_STATIC); break;
+        default: sqlite3_bind_null(stmt, 2); break;
+    }
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (r->count < 256) {
+            r->ids[r->count] = sqlite3_column_int(stmt, 0);
+            r->distances[r->count] = sqlite3_column_double(stmt, 1);
+        }
+        r->count++;
+    }
+    sqlite3_reset(stmt);
+    return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
+}
+
+/* "candidate = ?" and "candidate IN (?)", which SQLite turns into "= ?", have no value
+   when the plan is made. Each statement is prepared once and bound again with every
+   value, against SQLite's own filter on the streaming scan. A join hands the scan one
+   value per row of the other table, each scored alone. */
+static void cf_check_bound(sqlite3 *db, const char *fn, const char *tbl, const char *label, const float *q) {
+    const char *forms[] = {
+        "SELECT rowid, distance FROM %s('%s', 'v', ?1, 5) WHERE candidate = ?2;",
+        "SELECT rowid, distance FROM %s('%s', 'v', ?1, 1) WHERE candidate IN (?2);",
+        "SELECT rowid, distance FROM %s('%s', 'v', ?1) WHERE candidate = ?2;",
+        "SELECT rowid, distance FROM %s('%s', 'v', ?1) WHERE candidate IN (?2);",
+    };
+    const char *names[] = {"top-5 with candidate = ?", "top-1 with candidate IN (?)", "streaming with candidate = ?", "streaming with candidate IN (?)"};
+    char sql[1024], msg[256];
+    sqlite3_stmt *ref = NULL;
+    cf_result want[CF_NVALUES], got, all;
+    int refs_ok = 1;
+
+    snprintf(sql, sizeof(sql), "SELECT rowid, distance FROM %s('%s', 'v', ?1) WHERE CAST(rowid AS INTEGER) = ?2;", fn, tbl);
+    if (sqlite3_prepare_v2(db, sql, -1, &ref, NULL) != SQLITE_OK) refs_ok = 0;
+    for (int v = 0; refs_ok && v < CF_NVALUES; ++v) {
+        if (cf_run_bound(ref, q, &cf_values[v], &want[v]) != SQLITE_OK || want[v].count != cf_value_rows[v]) refs_ok = 0;
+    }
+    sqlite3_finalize(ref);
+    snprintf(msg, sizeof(msg), "candidate %s: reference for bound values", label);
+    ASSERT(refs_ok, msg);
+
+    for (int f = 0; f < 4; ++f) {
+        sqlite3_stmt *stmt = NULL;
+        int ok = refs_ok;
+        snprintf(sql, sizeof(sql), forms[f], fn, tbl);
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) ok = 0;
+        /* twice through the values, so each is bound after another */
+        for (int pass = 0; ok && pass < 2; ++pass) {
+            for (int v = 0; ok && v < CF_NVALUES; ++v) {
+                if (cf_run_bound(stmt, q, &cf_values[v], &got) != SQLITE_OK || !cf_same_rows(&got, &want[v])) ok = 0;
+            }
+        }
+        sqlite3_finalize(stmt);
+        snprintf(msg, sizeof(msg), "candidate %s: %s, bound again with integers, NULL, text and reals", label, names[f]);
+        ASSERT(ok, msg);
+    }
+
+    /* a join: every joined row with a vector, each with its own distance */
+    snprintf(sql, sizeof(sql), "SELECT rowid, distance FROM %s('%s', 'v', ?1) WHERE CAST(rowid AS INTEGER) IN (SELECT id FROM cf_pick WHERE id %% 7 = 3) ORDER BY distance, rowid;", fn, tbl);
+    int rc = cf_run(db, sql, q, &all);
+    snprintf(sql, sizeof(sql), "SELECT v.rowid, v.distance FROM cf_pick t JOIN %s('%s', 'v', ?1, 5) v ON v.candidate = t.id WHERE t.id %% 7 = 3;", fn, tbl);
+    snprintf(msg, sizeof(msg), "candidate %s: with k, a join scores each joined row alone and returns them all", label);
+    ASSERT(rc == SQLITE_OK && all.count > 5 && cf_run(db, sql, q, &got) == SQLITE_OK && cf_same_rows(&got, &all), msg);
+    snprintf(sql, sizeof(sql), "SELECT v.rowid, v.distance FROM cf_pick t JOIN %s('%s', 'v', ?1, 5) v ON v.candidate = t.id WHERE t.id %% 7 = 3 ORDER BY v.distance LIMIT 5;", fn, tbl);
+    snprintf(msg, sizeof(msg), "candidate %s: a join with ORDER BY distance LIMIT 5 gives the top 5 of the joined rows", label);
+    ASSERT(cf_run(db, sql, q, &got) == SQLITE_OK && cf_is_topk(&got, &all, 5), msg);
+    snprintf(sql, sizeof(sql), "SELECT v.rowid, v.distance FROM cf_pick t JOIN %s('%s', 'v', ?1) v ON v.candidate = t.id WHERE t.id %% 7 = 3;", fn, tbl);
+    snprintf(msg, sizeof(msg), "candidate %s: a streaming join gives the same rows", label);
+    ASSERT(cf_run(db, sql, q, &got) == SQLITE_OK && cf_same_rows(&got, &all), msg);
+}
+
 static void test_candidate_filter(sqlite3 *db) {
     printf("\n=== Candidate list ===\n");
 
@@ -1798,6 +1886,7 @@ static void test_candidate_filter(sqlite3 *db) {
 
     /* full precision */
     cf_check_scan(db, "vector_full_scan", tbl, "full scan", q);
+    cf_check_bound(db, "vector_full_scan", tbl, "full scan", q);
 
     /* quantized: on disk in several chunks, then preloaded */
     const char *qtypes[] = {"INT8", "UINT8", "1BIT", "TURBO4", "TURBO2"};
@@ -1807,11 +1896,13 @@ static void test_candidate_filter(sqlite3 *db) {
         ASSERT(exec_sql(db, sql) == SQLITE_OK, "candidate: quantize in several chunks");
         snprintf(label, sizeof(label), "%s on disk", qtypes[t]);
         cf_check_scan(db, "vector_quantize_scan", tbl, label, q);
+        cf_check_bound(db, "vector_quantize_scan", tbl, label, q);
 
         snprintf(sql, sizeof(sql), "SELECT vector_quantize_preload('%s', 'v');", tbl);
         ASSERT(exec_sql(db, sql) == SQLITE_OK, "candidate: preload");
         snprintf(label, sizeof(label), "%s preloaded", qtypes[t]);
         cf_check_scan(db, "vector_quantize_scan", tbl, label, q);
+        cf_check_bound(db, "vector_quantize_scan", tbl, label, q);
         snprintf(sql, sizeof(sql), "SELECT vector_quantize_cleanup('%s', 'v');", tbl);
         exec_sql(db, sql);
     }
@@ -1854,8 +1945,97 @@ static void test_candidate_filter(sqlite3 *db) {
            "candidate: a join on rowid with k gives the top k");
     ASSERT(cf_run(db, "SELECT v.rowid, v.distance FROM cf_pick t JOIN vector_full_scan('tcf', 'v', ?1) v ON v.rowid = t.id;", q, &r) == SQLITE_OK && r.count == CF_ROWS,
            "candidate: a streaming join on rowid gives every row with a vector");
-    ASSERT(cf_run(db, "SELECT v.rowid, v.distance FROM cf_pick t JOIN vector_full_scan('tcf', 'v', ?1, 5) v ON v.candidate = t.id;", q, &r) != SQLITE_OK,
-           "candidate: with k, candidate from a join is refused rather than applied after the top k");
+    /* with k, what SQLite never hands the scan is applied to the top k, as API.md says,
+       and the form it suggests instead gives the top k among the rows meant */
+    {
+        const char *after[] = {
+            "WHERE candidate NOT IN (SELECT id FROM cf_pick WHERE id % 2 = 0)",
+            "WHERE candidate IN (76, 78) OR candidate = 150",
+            "WHERE +candidate IN (76, 78, 150)",
+            "WHERE candidate + 0 IN (76, 78, 150)",
+            "WHERE NOT (candidate = 77)",
+        };
+        const char *instead[] = {
+            "WHERE candidate IN (SELECT id FROM cf_pick WHERE id NOT IN (SELECT id FROM cf_pick WHERE id % 2 = 0))",
+            "WHERE candidate IN (76, 78, 150)",
+            "WHERE candidate IN (76, 78, 150)",
+            "WHERE candidate IN (76, 78, 150)",
+            "WHERE candidate IN (SELECT id FROM cf_pick WHERE id != 77)",
+        };
+        const char *refs[] = {
+            "WHERE CAST(rowid AS INTEGER) NOT IN (SELECT id FROM cf_pick WHERE id % 2 = 0)",
+            "WHERE CAST(rowid AS INTEGER) IN (76, 78, 150)",
+            "WHERE CAST(rowid AS INTEGER) IN (76, 78, 150)",
+            "WHERE CAST(rowid AS INTEGER) IN (76, 78, 150)",
+            "WHERE CAST(rowid AS INTEGER) != 77",
+        };
+        const char *names[] = {"NOT IN", "an OR", "+candidate", "candidate + 0", "NOT (candidate = ...)"};
+        char msg[256];
+        cf_result top, all;
+        cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 3);", q, &top);
+        for (int i = 0; i < 5; ++i) {
+            snprintf(sql, sizeof(sql), "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 3) %s;", refs[i]);
+            cf_run(db, sql, q, &ref);
+            snprintf(sql, sizeof(sql), "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 3) %s;", after[i]);
+            snprintf(msg, sizeof(msg), "candidate: with k, %s is applied to the top k, so fewer than k rows come back", names[i]);
+            ASSERT(cf_run(db, sql, q, &r) == SQLITE_OK && cf_same_rows(&r, &ref) && r.count < 3 && top.count == 3, msg);
+
+            snprintf(sql, sizeof(sql), "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) %s ORDER BY distance, rowid;", refs[i]);
+            cf_run(db, sql, q, &all);
+            snprintf(sql, sizeof(sql), "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 3) %s;", instead[i]);
+            snprintf(msg, sizeof(msg), "candidate: with k, the list written instead of %s gives the top k", names[i]);
+            ASSERT(cf_run(db, sql, q, &r) == SQLITE_OK && cf_is_topk(&r, &all, 3), msg);
+        }
+
+        /* a join with the scan forced first: the other table's values cannot reach it */
+        cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE CAST(rowid AS INTEGER) IN (SELECT id FROM cf_pick WHERE id % 2 = 0);", q, &ref);
+        ASSERT(cf_run(db, "SELECT v.rowid, v.distance FROM vector_full_scan('tcf', 'v', ?1, 5) v CROSS JOIN cf_pick t ON v.candidate = t.id WHERE t.id % 2 = 0;", q, &r) == SQLITE_OK &&
+               cf_same_rows(&r, &ref) && r.count < 5,
+               "candidate: with k, a CROSS JOIN with the scan first is applied to the top k");
+
+        /* a row value is handed over one value at a time, as a join is */
+        cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) WHERE CAST(rowid AS INTEGER) IN (SELECT id FROM cf_pick WHERE id % 7 = 3);", q, &all);
+        ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE (candidate, 1) IN (SELECT id, 1 FROM cf_pick WHERE id % 7 = 3);", q, &r) == SQLITE_OK &&
+               all.count > 5 && cf_same_rows(&r, &all),
+               "candidate: with k, a row value scores each listed row alone and returns them all");
+
+        /* text compares as it would with the column: '3' is row 3, as SQLite's filter has it */
+        cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) WHERE CAST(rowid AS INTEGER) = ' 3 ';", q, &ref);
+        ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE candidate = ' 3 ';", q, &r) == SQLITE_OK &&
+               ref.count == 1 && cf_same_rows(&r, &ref),
+               "candidate: with k, candidate = a text constant matches as against the rowid");
+        ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) WHERE candidate = ' 3 ';", q, &r) == SQLITE_OK && cf_same_rows(&r, &ref),
+               "candidate: streaming, candidate = a text constant matches as against the rowid");
+        ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE candidate = '3x';", q, &r) == SQLITE_OK && r.count == 0,
+               "candidate: with k, text that is no number matches nothing");
+
+        /* a value known only when the statement runs */
+        cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) WHERE CAST(rowid AS INTEGER) = 150;", q, &ref);
+        ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE candidate = (SELECT max(id) FROM cf_pick WHERE id <= 150);", q, &r) == SQLITE_OK &&
+               ref.count == 1 && cf_same_rows(&r, &ref),
+               "candidate: with k, candidate = a scalar subquery");
+        ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE candidate = abs(-150);", q, &r) == SQLITE_OK && cf_same_rows(&r, &ref),
+               "candidate: with k, candidate = an expression");
+
+        /* errors: two conditions SQLite hands over separately, and an IN list SQLite can
+           hand over whole only among a statement's first 32 constraints */
+        /* SQLite turns an OR of values into an IN list; some versions then also hand over
+           each value alone, which is refused. Either way, never other rows */
+        cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) WHERE CAST(rowid AS INTEGER) IN (76, 78) ORDER BY distance, rowid;", q, &ref);
+        {
+            int orc = cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 1) WHERE candidate = 76 OR candidate = 78;", q, &r);
+            ASSERT(ref.count == 2 && (orc != SQLITE_OK || cf_is_topk(&r, &ref, 1)),
+                   "candidate: with k, candidate = a OR candidate = b gives the top k among them or is refused");
+        }
+        ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) WHERE candidate = 76 OR candidate = 78;", q, &r) == SQLITE_OK &&
+               ref.count == 2 && cf_same_rows(&r, &ref),
+               "candidate: streaming, candidate = a OR candidate = b gives the same rows");
+        char many[4096];
+        snprintf(many, sizeof(many), "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE");
+        for (int i = 0; i < 32; ++i) strcat(many, " distance >= 0 AND");
+        strcat(many, " candidate IN (76, 78, 150);");
+        ASSERT(cf_run(db, many, q, &r) != SQLITE_OK, "candidate: with k, an IN list after 32 other constraints is refused");
+    }
     ASSERT(cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1, 5) WHERE candidate > 10;", q, &r) != SQLITE_OK,
            "candidate: with k, a range on candidate is refused");
     cf_run(db, "SELECT rowid, distance FROM vector_full_scan('tcf', 'v', ?1) WHERE +rowid > 190;", q, &ref);

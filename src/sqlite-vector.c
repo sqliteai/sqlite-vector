@@ -121,9 +121,9 @@ SQLITE_EXTENSION_INIT1
 #define VECTOR_IDX_LIST_IN                          4       // an IN list SQLite hands over whole
 #define VECTOR_IDX_LIST_VALUE                       8       // a single value
 
-// sqlite3_vtab_in() and sqlite3_vtab_rhs_value() arrived in 3.38.0. A build against older
-// headers, a host library older than that at run time, or a build with
-// SQLITE_VECTOR_OMIT_VTAB_IN (which is how that path is tested) never takes a list.
+// sqlite3_vtab_in() arrived in 3.38.0. A build against older headers, a host library
+// older than that at run time, or a build with SQLITE_VECTOR_OMIT_VTAB_IN (which is how
+// that path is tested) never takes a list.
 #if SQLITE_VERSION_NUMBER >= 3038000 && !defined(SQLITE_VECTOR_OMIT_VTAB_IN)
 #define VECTOR_HAVE_VTAB_IN                         1
 #endif
@@ -2887,7 +2887,12 @@ enum { FILTER_LOOKUP = 1, FILTER_RANGE, FILTER_CHUNKS, FILTER_SEEK, FILTER_WALK 
 // list arrives with the column's affinity already applied, so a rowid IN ('3') comes
 // here as the integer 3)
 static bool vFilterValueToRowid (sqlite3_value *value, int64_t *out) {
-    switch (sqlite3_value_type(value)) {
+    // SQLite gives the members of an IN list the column's INTEGER affinity, but hands over
+    // the value of "candidate = ..." as it is: text such as '3' then gets the same numeric
+    // affinity a comparison with the column would give it
+    int type = sqlite3_value_type(value);
+    if (type == SQLITE_TEXT) type = sqlite3_value_numeric_type(value);
+    switch (type) {
         case SQLITE_INTEGER:
             *out = (int64_t)sqlite3_value_int64(value);
             return true;
@@ -3523,14 +3528,18 @@ static int vFullScanBestIndex (sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo) 
     }
 
     // the candidate constraint can be taken as an IN list handed over whole, or as one
-    // constant ("candidate IN (5)" reaches here as "candidate = 5")
+    // value ("candidate IN (5)" and "candidate IN (?)" reach here as "candidate = ...").
+    // A value with none at planning, a bound parameter or a column of a table joined
+    // before this one, arrives in xFilter: once, or once per row of the outer loop, each
+    // time a list of one. That is only sure once sqlite3_vtab_in() has said the constraint
+    // is no IN list, and it can say so only of the first 32 constraints: an IN list
+    // further on would be fed to xFilter one value at a time.
     int list = -1;
     bool list_in = false;
     #ifdef VECTOR_HAVE_VTAB_IN
     if (candidate >= 0 && can_in) {
-        sqlite3_value *rhs = NULL;
         if (sqlite3_vtab_in(pIdxInfo, candidate, -1)) { list = candidate; list_in = true; }
-        else if (sqlite3_vtab_rhs_value(pIdxInfo, candidate, &rhs) == SQLITE_OK) list = candidate;
+        else if (candidate < 32) list = candidate;
     }
     #endif
 
@@ -3538,7 +3547,7 @@ static int vFullScanBestIndex (sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo) 
         // with k, a candidate constraint SQLite applied after the top k would return other
         // rows than the ones asked for, so it is taken here or the plan is refused
         if (candidate_other || (candidate >= 0 && list < 0)) {
-            return sqlite_vtab_set_error(tab, "candidate takes a list, as candidate IN (...), or a single constant%s", can_in ? "" : "; SQLite 3.38.0 or later is required");
+            return sqlite_vtab_set_error(tab, "candidate takes a list, as candidate IN (...), or a single value%s", can_in ? "" : "; SQLite 3.38.0 or later is required");
         }
         if (candidate_unusable && list < 0) return SQLITE_CONSTRAINT;
     } else if (list < 0 && rowid_in >= 0) {

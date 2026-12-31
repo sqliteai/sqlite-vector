@@ -345,12 +345,34 @@ so it can return fewer, often none. Without `k` the two give the same rows.
   it would with the rowid: repeats count once, `NULL` matches nothing, `'3'` and `3.0`
   match row 3, and a listed row whose vector is `NULL` is not returned. An empty list
   returns no rows.
-* With `k`, the list has to reach the scan whole, which needs SQLite 3.38.0 or later at
-  run time: an `IN` list SQLite hands over at once (`sqlite3_vtab_in()`), or a single
-  constant (`candidate = 5`, which is also what `candidate IN (5)` becomes). Any other
-  constraint on `candidate`, such as one taken from a join, and any `candidate` constraint
-  on an older SQLite, is an error rather than a filter applied after the top k. Without
-  `k`, SQLite applies whatever constraint the scan cannot take, with the same result.
+* With `k`, the scan takes `candidate IN (...)` as one list and `candidate = ...` as a list
+  of one, whether the value is a constant, a bound parameter or an expression. SQLite
+  turns `candidate IN (?)` into `candidate = ?`, so a list built with one placeholder per
+  value works at any length. This needs SQLite 3.38.0 or later at run time; on an older
+  SQLite any `candidate` constraint with `k` is an error.
+* In a join, `candidate = other.x` gives the scan one value for each row of `other`, and
+  each value is scored alone: every joined row that has a vector comes back with its
+  distance, and `k` does not count across them. Add `ORDER BY distance LIMIT 10` for the
+  10 nearest of them, or write `candidate IN (SELECT x FROM other)`, which scores them in
+  one pass. A row value, `(candidate, y) IN (...)`, is handed over one value at a time in
+  the same way. When the scan has to run first, as on the left of a `CROSS JOIN`, the
+  other table's values cannot reach it, and the join keeps only those of the top k rows
+  that match.
+* With `k`, any other constraint SQLite hands to the scan is an error rather than a filter
+  applied after the top k: a range, `!=`, `IS`, `IS NULL`, `LIKE`, two conditions on
+  `candidate` together, and an `IN` list after 32 other constraints, which SQLite can no
+  longer hand over whole. SQLite turns `candidate = 1 OR candidate = 2` into an `IN` list,
+  but some versions then also hand over each value alone, which is an error: write
+  `candidate IN (1, 2)`.
+* Some conditions never reach the scan: `NOT IN`, `NOT (candidate = ...)`, a condition
+  inside an `OR` (`candidate IN (10, 20) OR candidate = 5`), and a condition on an
+  expression of the column (`+candidate`, `candidate + 0`). SQLite applies them to the
+  rows the scan returns, so with `k` they filter the top k and fewer than k rows can come
+  back. Put the condition into the list instead:
+  `candidate IN (SELECT rowid FROM documents WHERE rowid NOT IN (1, 2))`, or
+  `candidate IN (10, 20, 5)`.
+* Without `k`, SQLite applies whatever constraint the scan does not take, with the same
+  rows.
 * In streaming mode `rowid IN (...)` is taken as a list the same way, since the rows do not
   change; `rowid = ...` from a join is never taken.
 
