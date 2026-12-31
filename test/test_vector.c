@@ -1422,7 +1422,7 @@ static void test_sourcedb(void) {
     const char *qstream = "SELECT id, distance FROM vector_quantize_scan('docs', 'v', ?1) ORDER BY distance, id LIMIT 5;";
     const float q[4] = {0.3f, -0.2f, 0.5f, 0.1f};
 
-    char a[256], b[256], plain[256], wr[256], fresh[256], turbo[256], onebit[256];
+    char a[256], b[256], plain[256], wr[256], fresh[256], turbo[256], onebit[256], ca[256], cb[256];
     long pid = (long)getpid();
     snprintf(a, sizeof(a), "/tmp/sqlite_vector_sourcedb_a_%ld.db", pid);
     snprintf(b, sizeof(b), "/tmp/sqlite_vector_sourcedb_b_%ld.db", pid);
@@ -1431,6 +1431,8 @@ static void test_sourcedb(void) {
     snprintf(fresh, sizeof(fresh), "/tmp/sqlite_vector_sourcedb_fresh_%ld.db", pid);
     snprintf(turbo, sizeof(turbo), "/tmp/sqlite_vector_sourcedb_turbo_%ld.db", pid);
     snprintf(onebit, sizeof(onebit), "/tmp/sqlite_vector_sourcedb_1bit_%ld.db", pid);
+    snprintf(ca, sizeof(ca), "/tmp/sqlite_vector_sourcedb_ca_%ld.db", pid);
+    snprintf(cb, sizeof(cb), "/tmp/sqlite_vector_sourcedb_cb_%ld.db", pid);
 
     /* A and B hold the same directions, B ten times longer: INT8 gives each its own scale */
     ASSERT(sourcedb_make(a, docs, 1.0f, 40, "qtype=INT8") == 0, "sourcedb: database A made and quantized as INT8");
@@ -1439,6 +1441,8 @@ static void test_sourcedb(void) {
     ASSERT(sourcedb_make(fresh, docs, 1.0f, 40, NULL) == 0, "sourcedb: database to quantize through the attachment");
     ASSERT(sourcedb_make(turbo, docs, 1.0f, 40, "qtype=TURBO") == 0, "sourcedb: database quantized as TURBO");
     ASSERT(sourcedb_make(onebit, docs, 1.0f, 40, "qtype=1BIT") == 0, "sourcedb: database quantized as 1BIT");
+    ASSERT(sourcedb_make(ca, docs, 1.0f, 40, "qtype=INT8") == 0 && sourcedb_make(cb, docs, 10.0f, 40, "qtype=INT8") == 0,
+           "sourcedb: two more quantized databases, for vector_quantize_cleanup");
     ASSERT(sourcedb_make(wr, "CREATE TABLE docs (id INTEGER PRIMARY KEY, v BLOB) WITHOUT ROWID;", 1.0f, 40, NULL) == 0,
            "sourcedb: WITHOUT ROWID database made");
 
@@ -1582,6 +1586,38 @@ static void test_sourcedb(void) {
            "sourcedb: vector_quantize_cleanup drops the index in extdb");
     exec_sql(db, "DETACH extdb;");
 
+    /* vector_quantize_cleanup and vector_quantize_memory refuse a file vector_init did not
+       read, as the scans do: cleanup must not drop the index of the file attached since */
+    {
+        const char *cleanup = "SELECT vector_quantize_cleanup('docs', 'v');";
+        const char *memory = "SELECT vector_quantize_memory('docs', 'v');";
+        const char *has_index = "SELECT count(*) FROM extdb.sqlite_master WHERE name = 'vector0_docs_v';";
+        sourcedb_attach(db, ca, 0);
+        sourcedb_init(db);
+        exec_sql(db, "DETACH extdb;");
+        sourcedb_attach(db, cb, 0);
+        ASSERT(sqlite3_exec(db, cleanup, NULL, NULL, NULL) != SQLITE_OK, "sourcedb: vector_quantize_cleanup of a new file before vector_init is refused");
+        ASSERT(sourcedb_count(db, has_index) == 1, "sourcedb: the new file's index is still there");
+        ASSERT(sqlite3_exec(db, memory, NULL, NULL, NULL) != SQLITE_OK, "sourcedb: vector_quantize_memory of a new file before vector_init is refused");
+        exec_sql(db, "DETACH extdb;");
+        ASSERT(sqlite3_exec(db, cleanup, NULL, NULL, NULL) != SQLITE_OK, "sourcedb: vector_quantize_cleanup after DETACH is refused");
+        ASSERT(sqlite3_exec(db, memory, NULL, NULL, NULL) != SQLITE_OK, "sourcedb: vector_quantize_memory after DETACH is refused");
+        sourcedb_attach(db, ca, 0);
+        ASSERT(sourcedb_count(db, has_index) == 1, "sourcedb: the first file's index is still there");
+        exec_sql(db, "DETACH extdb;");
+
+        /* after vector_init the cleanup drops the index of that file and of no other */
+        sourcedb_attach(db, cb, 0);
+        sourcedb_init(db);
+        ASSERT(sourcedb_count(db, memory) > 0, "sourcedb: vector_quantize_memory after vector_init");
+        ASSERT(exec_sql(db, cleanup) == SQLITE_OK && sourcedb_count(db, has_index) == 0,
+               "sourcedb: vector_quantize_cleanup after vector_init drops the new file's index");
+        exec_sql(db, "DETACH extdb;");
+        sourcedb_attach(db, ca, 0);
+        ASSERT(sourcedb_count(db, has_index) == 1, "sourcedb: and leaves the first file's index");
+        exec_sql(db, "DETACH extdb;");
+    }
+
     /* a name that is not attached */
     ASSERT(sqlite3_exec(db, "SELECT vector_init('docs', 'v', '" SOURCEDB_OPTS ",sourcedb=nosuch');", NULL, NULL, NULL) != SQLITE_OK,
            "sourcedb: a database that is not attached is refused");
@@ -1613,7 +1649,7 @@ static void test_sourcedb(void) {
         }
     }
 
-    unlink(a); unlink(b); unlink(plain); unlink(wr); unlink(fresh); unlink(turbo); unlink(onebit);
+    unlink(a); unlink(b); unlink(plain); unlink(wr); unlink(fresh); unlink(turbo); unlink(onebit); unlink(ca); unlink(cb);
 }
 
 /* ---------- Main ---------- */

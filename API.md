@@ -128,8 +128,12 @@ This ensures that each vector can be uniquely identified and efficiently referen
   and column that names another database, or none, is an error.
   After a `DETACH` and an `ATTACH` of another file under the same name, call `vector_init()`
   again. It reads the table and its quantization metadata from the new file and drops a
-  copy loaded by `vector_quantize_preload()`; until then the scans refuse that table rather
-  than apply one file's quantization to another's index.
+  copy loaded by `vector_quantize_preload()`. Until then the scans, `vector_quantize()`,
+  `vector_quantize_preload()`, `vector_quantize_memory()` and `vector_quantize_cleanup()`
+  refuse that table, rather than apply one file's quantization to another's index or drop
+  the new file's index. The file is told by its name: two in-memory databases attached one
+  after the other under the same name both have an empty name and are not told apart, so
+  call `vector_init()` after each such `ATTACH`.
   A scan that has finished, hit its `LIMIT` or been reset does not hold the database, so
   `DETACH` works; one stopped part way without a reset holds it, as any statement does.
   Scans work on a database attached read-only.

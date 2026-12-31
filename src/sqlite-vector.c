@@ -2519,11 +2519,16 @@ static void vector_quantize_memory (sqlite3_context *context, int argc, sqlite3_
     
     // reads the database vector_init named for this table, if it named one
     table_context *t_ctx = vector_context_lookup((vector_context *)sqlite3_user_data(context), table_name, column_name);
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    const char *source_error = t_ctx ? table_context_source_error(db, t_ctx) : NULL;
+    if (source_error) {
+        context_result_error(context, SQLITE_ERROR, "Database '%s' of '%s.%s' %s", t_ctx->s_name, table_name, column_name, source_error);
+        return;
+    }
     
     char sql[STATIC_SQL_SIZE];
     generate_memory_quant_table(t_ctx ? t_ctx->s_name : NULL, table_name, column_name, sql);
     
-    sqlite3 *db = sqlite3_context_db_handle(context);
     sqlite3_int64 memory = sqlite_read_int64(db, sql);
     sqlite3_result_int64(context, memory);
 }
@@ -2539,13 +2544,21 @@ static void vector_quantize_cleanup (sqlite3_context *context, int argc, sqlite3
     table_context *t_ctx = vector_context_lookup(v_ctx, table_name, column_name);
     if (!t_ctx) return; // if no table context exists then do nothing
 
+    // the index to drop is the one in the file vector_init read, not another file attached
+    // under the same name since
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    const char *source_error = table_context_source_error(db, t_ctx);
+    if (source_error) {
+        context_result_error(context, SQLITE_ERROR, "Database '%s' of '%s.%s' %s", t_ctx->s_name, table_name, column_name, source_error);
+        return;
+    }
+
     // release any memory used in quantization: scans still walking the index keep it
     // alive through their own reference and free it when they are done
     preload_index_install(t_ctx, NULL);
 
     // drop quant table (if any)
     char sql[STATIC_SQL_SIZE];
-    sqlite3 *db = sqlite3_context_db_handle(context);
     generate_drop_quant_table(t_ctx->s_name, table_name, column_name, sql);
     sqlite3_exec(db, sql, NULL, NULL, NULL);
 }

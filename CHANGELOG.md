@@ -12,8 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   statement the extension runs for that table names the database, including its quantized
   index and its `_sqliteai_vector` metadata. A program that attaches one database after
   another under the same name calls `vector_init()` after each `ATTACH`; the scale, offset
-  and primary key are then read again, and a scan refuses an entry whose file was detached
-  or replaced. Without `sourcedb` nothing changes, and no index needs rebuilding.
+  and primary key are then read again. Until then the scans and the other functions that
+  read or write the table, `vector_quantize_cleanup()` included, refuse an entry whose file
+  was detached or replaced. Without `sourcedb` nothing changes, and no index needs
+  rebuilding.
 
 ## [1.2.1] - 2026-12-31
 
