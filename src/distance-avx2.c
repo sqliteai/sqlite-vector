@@ -29,15 +29,16 @@ static inline double hsum256d(__m256d v) {
     return _mm_cvtsd_f64(ss);
 }
 
-// per-block Inf mismatch test on 8 lanes (returns true if L1/L2 should be +Inf)
-static inline bool block_has_l2_inf_mismatch_8(const uint16_t *a, const uint16_t *b) {
-    /* mismatch if (a_inf ^ b_inf) OR (both Inf and signs differ) */
-    for (int k = 0; k < 8; ++k) {
-        uint16_t ak = a[k], bk = b[k];
-        bool ai = f16_is_inf(ak), bi = f16_is_inf(bk);
-        if ((ai ^ bi) || (ai && bi && (f16_sign(ak) != f16_sign(bk)))) return true;
-    }
-    return false;
+/* If either operand is infinite, only the identical signed infinity matches. */
+static inline bool block_has_inf_mismatch_8(const uint16_t *a, const uint16_t *b, int16_t infinity) {
+    const __m128i x = _mm_loadu_si128((const __m128i *)a);
+    const __m128i y = _mm_loadu_si128((const __m128i *)b);
+    const __m128i magnitude = _mm_set1_epi16(0x7fff);
+    const __m128i inf = _mm_set1_epi16(infinity);
+    const __m128i x_inf = _mm_cmpeq_epi16(_mm_and_si128(x, magnitude), inf);
+    const __m128i y_inf = _mm_cmpeq_epi16(_mm_and_si128(y, magnitude), inf);
+    const __m128i either_inf = _mm_or_si128(x_inf, y_inf);
+    return !_mm_testc_si128(_mm_cmpeq_epi16(x, y), either_inf);
 }
 
 /* 8×bf16 -> 8×f32: widen to u32, shift <<16, reinterpret as f32 */
@@ -47,17 +48,6 @@ static inline __m256 bf16x8_to_f32x8_loadu(const uint16_t* p) {
     v32 = _mm256_slli_epi32(v32, 16);                             // <<16
     return _mm256_castsi256_ps(v32);                              // bitcast to f32
 }
-
-/* Any lane has infinite difference?  (a_inf ^ b_inf) || (both inf and signs differ) */
-static inline bool block_has_l2_inf_mismatch_bf16_8(const uint16_t* a, const uint16_t* b) {
-    for (int k = 0; k < 8; ++k) {
-        uint16_t ak = a[k], bk = b[k];
-        bool ai = bfloat16_is_inf(ak), bi = bfloat16_is_inf(bk);
-        if ((ai ^ bi) || (ai && bi && (bfloat16_sign(ak) != bfloat16_sign(bk)))) return true;
-    }
-    return false;
-}
-
 
 // MARK: - FLOAT32 -
 
@@ -233,7 +223,7 @@ static inline float float16_distance_l2_impl_avx2(const void *v1, const void *v2
 
     for (; i <= n - 8; i += 8) {
         /* Inf mismatch => distance is +Inf */
-        if (block_has_l2_inf_mismatch_8(a + i, b + i)) return INFINITY;
+        if (block_has_inf_mismatch_8(a + i, b + i, 0x7c00)) return INFINITY;
 
         /* convert 8 f16 -> 8 f32 and zero-out NaN diffs */
         float diff_f32[8];
@@ -294,7 +284,7 @@ float float16_distance_l1_avx2 (const void *v1, const void *v2, int n) {
     int i = 0;
 
     for (; i <= n - 8; i += 8) {
-        if (block_has_l2_inf_mismatch_8(a + i, b + i)) return INFINITY;
+        if (block_has_inf_mismatch_8(a + i, b + i, 0x7c00)) return INFINITY;
 
         float absdiff_f32[8];
         for (int k = 0; k < 8; ++k) {
@@ -434,7 +424,7 @@ static inline float bfloat16_distance_l2_impl_avx2 (const void *v1, const void *
     int i = 0;
 
     for (; i <= n - 8; i += 8) {
-        if (block_has_l2_inf_mismatch_bf16_8(a + i, b + i)) return INFINITY;
+        if (block_has_inf_mismatch_8(a + i, b + i, 0x7f80)) return INFINITY;
 
         __m256 af = bf16x8_to_f32x8_loadu(a + i);
         __m256 bf = bf16x8_to_f32x8_loadu(b + i);
@@ -499,7 +489,7 @@ float bfloat16_distance_l1_avx2 (const void *v1, const void *v2, int n) {
     int i = 0;
 
     for (; i <= n - 8; i += 8) {
-        if (block_has_l2_inf_mismatch_bf16_8(a + i, b + i)) return INFINITY;
+        if (block_has_inf_mismatch_8(a + i, b + i, 0x7f80)) return INFINITY;
 
         __m256 af = bf16x8_to_f32x8_loadu(a + i);
         __m256 bf = bf16x8_to_f32x8_loadu(b + i);
