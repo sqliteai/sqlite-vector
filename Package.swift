@@ -14,8 +14,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "vectorBinary",
-            url: "https://github.com/sqliteai/sqlite-vector/releases/download/1.2.0/vector-apple-xcframework-1.2.0.zip",
-            checksum: "b6b1a18078324a1d6aae2b56e1b5710946a094dab8b588325236a495324cc06e"
+            url: "https://github.com/sqliteai/sqlite-vector/releases/download/1.2.1/vector-apple-xcframework-1.2.1.zip",
+            checksum: "ec096a6853ba8cfe79f7f1f73114290c9f36f7733a42fb503a9e2ca01fd8ccef"
         ),
         .target(
             name: "vector",
