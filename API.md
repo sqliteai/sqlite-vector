@@ -119,6 +119,24 @@ This ensures that each vector can be uniquely identified and efficiently referen
   unchanged. It is an assertion, not a request: if the stored vectors are *not* unit
   length the distances will be wrong. Quantized scans ignore it, because the quantized
   index holds scaled integers whose norm is not 1. Default `0`.
+* `sourcedb`: The name of the attached database that holds the table (`main` and `temp`
+  work too). Every statement the extension runs for this table then names that database:
+  reading the table, its quantized index and its metadata, and writing them in
+  `vector_quantize()`. Without it the table is looked up in `main` and read by its
+  unqualified name, as before. A connection keeps one entry per table and column, and it
+  stays with the database the first `vector_init()` named: a later call for the same table
+  and column that names another database, or none, is an error.
+  After a `DETACH` and an `ATTACH` of another file under the same name, call `vector_init()`
+  again. It reads the table and its quantization metadata from the new file and drops a
+  copy loaded by `vector_quantize_preload()`. Until then the scans, `vector_quantize()`,
+  `vector_quantize_preload()`, `vector_quantize_memory()` and `vector_quantize_cleanup()`
+  refuse that table, rather than apply one file's quantization to another's index or drop
+  the new file's index. The file is told by its name: two in-memory databases attached one
+  after the other under the same name both have an empty name and are not told apart, so
+  call `vector_init()` after each such `ATTACH`.
+  A scan that has finished, hit its `LIMIT` or been reset does not hold the database, so
+  `DETACH` works; one stopped part way without a reset holds it, as any statement does.
+  Scans work on a database attached read-only.
 
 **Example:**
 
@@ -127,6 +145,12 @@ SELECT vector_init('documents', 'embedding', 'dimension=384,type=FLOAT32,distanc
 
 -- embeddings already normalized by the model: faster cosine, same results
 SELECT vector_init('documents', 'embedding', 'dimension=384,type=FLOAT32,distance=cosine,normalized=1');
+
+-- one connection, one database after another under the same name
+ATTACH 'docs-2024.db' AS extdb;
+SELECT vector_init('documents', 'embedding', 'dimension=384,type=FLOAT32,sourcedb=extdb');
+SELECT rowid, distance FROM vector_quantize_scan('documents', 'embedding', ?1, 10);
+DETACH extdb;
 ```
 
 ---

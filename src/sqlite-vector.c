@@ -125,8 +125,10 @@ SQLITE_EXTENSION_INIT1
 #define OPTION_KEY_QUANTBITS                        "qbits"
 #define OPTION_KEY_QUANTSCALE                       "qscale"        // used only in serialize/unserialize
 #define OPTION_KEY_QUANTOFFSET                      "qoffset"       // used only in serialize/unserialize
+#define OPTION_KEY_SOURCEDB                         "sourcedb"      // used only in vector_init
 
-#define VECTOR_INTERNAL_TABLE                       "CREATE TABLE IF NOT EXISTS _sqliteai_vector (tblname TEXT, colname TEXT, key TEXT, value ANY, PRIMARY KEY(tblname, colname, key));"
+#define VECTOR_INTERNAL_COLUMNS                     "(tblname TEXT, colname TEXT, key TEXT, value ANY, PRIMARY KEY(tblname, colname, key))"
+#define VECTOR_INTERNAL_TABLE                       "CREATE TABLE IF NOT EXISTS _sqliteai_vector " VECTOR_INTERNAL_COLUMNS ";"
 
 typedef struct turbo_rotation_plan turbo_rotation_plan;
 
@@ -156,6 +158,8 @@ typedef struct {
     char            *t_name;                // table name
     char            *c_name;                // column name
     char            *pk_name;               // INTEGER primary key name (in case of WITHOUT ROWID tables) or rowid if NULL
+    char            *s_name;                // database named by the sourcedb option, or NULL for the unqualified name
+    char            *s_file;                // file of that database when vector_init last read it, NULL if unread
     
     vector_options  options;                // options parsed in key=value arguments
     float           scale;                  // computed value by quantization
@@ -277,14 +281,25 @@ static void preload_index_install (table_context *t_ctx, preload_index *idx) {
 
 // MARK: - SQLite Utils -
 
-bool sqlite_system_exists (sqlite3 *db, const char *name, const char *type) {
+// The text that goes before a table name in a statement: "" for the unqualified name,
+// which SQLite resolves as it always has, or "schema". when vector_init was given a
+// sourcedb. A table in an attached database is only reached through its schema name:
+// sqlite_master and an unqualified _sqliteai_vector are main's.
+static const char *schema_prefix (const char *schema, char buf[STATIC_SQL_SIZE]) {
+    if (!schema) return "";
+    sqlite3_snprintf(STATIC_SQL_SIZE, buf, "\"%w\".", schema);
+    return buf;
+}
+
+bool sqlite_system_exists (sqlite3 *db, const char *schema, const char *name, const char *type) {
     DEBUG_VECTOR("system_exists %s: %s", type, name);
     
     sqlite3_stmt *vm = NULL;
     bool result = false;
     
     char sql[1024];
-    snprintf(sql, sizeof(sql), "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='%s' AND name=? COLLATE NOCASE);", type);
+    char prefix[STATIC_SQL_SIZE];
+    sqlite3_snprintf(sizeof(sql), sql, "SELECT EXISTS (SELECT 1 FROM %ssqlite_master WHERE type='%q' AND name=? COLLATE NOCASE);", schema_prefix(schema, prefix), type);
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto finalize;
     
@@ -303,12 +318,12 @@ finalize:
     return result;
 }
 
-bool sqlite_table_exists (sqlite3 *db, const char *name) {
-    return sqlite_system_exists(db, name, "table");
+bool sqlite_table_exists (sqlite3 *db, const char *schema, const char *name) {
+    return sqlite_system_exists(db, schema, name, "table");
 }
 
 bool sqlite_trigger_exists (sqlite3 *db, const char *name) {
-    return sqlite_system_exists(db, name, "trigger");
+    return sqlite_system_exists(db, NULL, name, "trigger");
 }
 
 static bool context_result_error (sqlite3_context *context, int rc, const char *format, ...) {
@@ -356,9 +371,11 @@ static void *sqlite_memdup (const void *v, int len) {
     return result;
 }
 
-bool sqlite_column_exists (sqlite3 *db, const char *table_name, const char *column_name) {
+bool sqlite_column_exists (sqlite3 *db, const char *schema, const char *table_name, const char *column_name) {
     char sql[STATIC_SQL_SIZE];
-    sqlite3_snprintf(sizeof(sql), sql, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('%q') WHERE name = ?1);", table_name);
+    // pragma_table_info takes the schema as its second argument
+    if (schema) sqlite3_snprintf(sizeof(sql), sql, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('%q', '%q') WHERE name = ?1);", table_name, schema);
+    else sqlite3_snprintf(sizeof(sql), sql, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('%q') WHERE name = ?1);", table_name);
     bool result = false;
     
     sqlite3_stmt *stmt = NULL;
@@ -373,9 +390,10 @@ bool sqlite_column_exists (sqlite3 *db, const char *table_name, const char *colu
     return result;
 }
 
-bool sqlite_column_is_blob (sqlite3 *db, const char *table_name, const char *column_name) {
+bool sqlite_column_is_blob (sqlite3 *db, const char *schema, const char *table_name, const char *column_name) {
     char sql[STATIC_SQL_SIZE];
-    sqlite3_snprintf(sizeof(sql), sql, "SELECT type FROM pragma_table_info('%q') WHERE name=?", table_name);
+    if (schema) sqlite3_snprintf(sizeof(sql), sql, "SELECT type FROM pragma_table_info('%q', '%q') WHERE name=?", table_name, schema);
+    else sqlite3_snprintf(sizeof(sql), sql, "SELECT type FROM pragma_table_info('%q') WHERE name=?", table_name);
     bool result = false;
     
     sqlite3_stmt *stmt = NULL;
@@ -393,8 +411,10 @@ bool sqlite_column_is_blob (sqlite3 *db, const char *table_name, const char *col
     return result;
 }
 
-static bool sqlite_table_is_without_rowid (sqlite3 *db, const char *table_name) {
-    const char *sql = "SELECT sql FROM sqlite_master WHERE type='table' AND name=?";
+static bool sqlite_table_is_without_rowid (sqlite3 *db, const char *schema, const char *table_name) {
+    char sql[STATIC_SQL_SIZE];
+    char prefix[STATIC_SQL_SIZE];
+    sqlite3_snprintf(sizeof(sql), sql, "SELECT sql FROM %ssqlite_master WHERE type='table' AND name=?", schema_prefix(schema, prefix));
     sqlite3_stmt *stmt = NULL;
     bool result = false;
     
@@ -411,12 +431,13 @@ static bool sqlite_table_is_without_rowid (sqlite3 *db, const char *table_name) 
     return result;
 }
 
-static char *sqlite_get_int_prikey_column (sqlite3 *db, const char *table_name) {
+static char *sqlite_get_int_prikey_column (sqlite3 *db, const char *schema, const char *table_name) {
     char sql[STATIC_SQL_SIZE];
     // one row per PRIMARY KEY column. The statement takes no parameters: the old version
     // both bound one anyway and read bare type/name columns alongside COUNT(*), which
     // SQLite takes from an arbitrary row of the group.
-    sqlite3_snprintf(sizeof(sql), sql, "SELECT name, type FROM pragma_table_info('%q') WHERE pk > 0;", table_name);
+    if (schema) sqlite3_snprintf(sizeof(sql), sql, "SELECT name, type FROM pragma_table_info('%q', '%q') WHERE pk > 0;", table_name, schema);
+    else sqlite3_snprintf(sizeof(sql), sql, "SELECT name, type FROM pragma_table_info('%q') WHERE pk > 0;", table_name);
     char *prikey = NULL;
 
     sqlite3_stmt *stmt = NULL;
@@ -440,24 +461,25 @@ static char *sqlite_get_int_prikey_column (sqlite3 *db, const char *table_name) 
     return prikey;
 }
 
-static bool sqlite_sanity_check (sqlite3_context *context, const char *table_name, const char *column_name) {
+static bool sqlite_sanity_check (sqlite3_context *context, const char *schema, const char *table_name, const char *column_name) {
     // sanity check table and column name
     sqlite3 *db = sqlite3_context_db_handle(context);
     
     // table_name must exists
-    if (sqlite_table_exists(db, table_name) == false) {
-        context_result_error(context, SQLITE_ERROR, "Table '%s' does not exist", table_name);
+    if (sqlite_table_exists(db, schema, table_name) == false) {
+        if (schema) context_result_error(context, SQLITE_ERROR, "Table '%s' does not exist in database '%s'", table_name, schema);
+        else context_result_error(context, SQLITE_ERROR, "Table '%s' does not exist", table_name);
         return false;
     }
     
     // column_name must exists
-    if (sqlite_column_exists(db, table_name, column_name) == false) {
+    if (sqlite_column_exists(db, schema, table_name, column_name) == false) {
         context_result_error(context, SQLITE_ERROR, "Column '%s' does not exist in table '%s'", column_name, table_name);
         return false;
     }
     
     // column_name must be of type BLOB
-    if (sqlite_column_is_blob(db, table_name, column_name) == false) {
+    if (sqlite_column_is_blob(db, schema, table_name, column_name) == false) {
         context_result_error(context, SQLITE_ERROR, "Column '%s' in table '%s' must be of type BLOB", column_name, table_name);
         return false;
     }
@@ -509,8 +531,10 @@ static void *sqlite_common_set_error (sqlite3_context *context, sqlite3_vtab *vt
     return NULL;
 }
 
-static int sqlite_serialize (sqlite3_context *context, const char *table_name, const char *column_name, int type, const char *key, int64_t ivalue, double fvalue) {
-    const char *sql = "REPLACE INTO _sqliteai_vector (tblname, colname, key, value) VALUES (?, ?, ?, ?);";
+static int sqlite_serialize (sqlite3_context *context, const char *schema, const char *table_name, const char *column_name, int type, const char *key, int64_t ivalue, double fvalue) {
+    char sql[STATIC_SQL_SIZE];
+    char prefix[STATIC_SQL_SIZE];
+    sqlite3_snprintf(sizeof(sql), sql, "REPLACE INTO %s_sqliteai_vector (tblname, colname, key, value) VALUES (?, ?, ?, ?);", schema_prefix(schema, prefix));
     sqlite3 *db = sqlite3_context_db_handle(context);
     sqlite3_stmt *vm = NULL;
     
@@ -542,9 +566,15 @@ cleanup:
 }
 
 static int sqlite_unserialize (sqlite3_context *context, table_context *ctx) {
-    const char *sql = "SELECT key, value FROM _sqliteai_vector WHERE tblname = ? AND colname = ?;";
+    char sql[STATIC_SQL_SIZE];
+    char prefix[STATIC_SQL_SIZE];
+    sqlite3_snprintf(sizeof(sql), sql, "SELECT key, value FROM %s_sqliteai_vector WHERE tblname = ? AND colname = ?;", schema_prefix(ctx->s_name, prefix));
     sqlite3 *db = sqlite3_context_db_handle(context);
     sqlite3_stmt *vm = NULL;
+    
+    // an attached database the extension has never written to has no metadata table,
+    // which is the same as one with no rows for this column; it may also be read-only
+    if (ctx->s_name && !sqlite_table_exists(db, ctx->s_name, "_sqliteai_vector")) return SQLITE_OK;
     
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto cleanup;
@@ -1716,28 +1746,34 @@ static inline size_t quantized_row_bytes (vector_qtype qtype, int dim, int bits)
 
 // MARK: - SQL -
 
-static char *generate_create_quant_table (const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
-    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "CREATE TABLE IF NOT EXISTS \"vector0_%w_%w\" (rowid1 INTEGER, rowid2 INTEGER, counter INTEGER, data BLOB);", table_name, column_name);
+static char *generate_create_quant_table (const char *schema, const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
+    char prefix[STATIC_SQL_SIZE];
+    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "CREATE TABLE IF NOT EXISTS %s\"vector0_%w_%w\" (rowid1 INTEGER, rowid2 INTEGER, counter INTEGER, data BLOB);", schema_prefix(schema, prefix), table_name, column_name);
 }
 
-static char *generate_drop_quant_table (const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
-    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "DROP TABLE IF EXISTS \"vector0_%w_%w\";", table_name, column_name);
+static char *generate_drop_quant_table (const char *schema, const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
+    char prefix[STATIC_SQL_SIZE];
+    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "DROP TABLE IF EXISTS %s\"vector0_%w_%w\";", schema_prefix(schema, prefix), table_name, column_name);
 }
 
-static char *generate_select_from_table (const char *table_name, const char *column_name, const char *pk_name, char sql[STATIC_SQL_SIZE]) {
-    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "SELECT \"%w\", \"%w\" FROM \"%w\" ORDER BY \"%w\";", pk_name, column_name, table_name, pk_name);
+static char *generate_select_from_table (const char *schema, const char *table_name, const char *column_name, const char *pk_name, char sql[STATIC_SQL_SIZE]) {
+    char prefix[STATIC_SQL_SIZE];
+    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "SELECT \"%w\", \"%w\" FROM %s\"%w\" ORDER BY \"%w\";", pk_name, column_name, schema_prefix(schema, prefix), table_name, pk_name);
 }
 
-static char *generate_select_quant_table (const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
-    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "SELECT counter, data FROM \"vector0_%w_%w\";", table_name, column_name);
+static char *generate_select_quant_table (const char *schema, const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
+    char prefix[STATIC_SQL_SIZE];
+    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "SELECT counter, data FROM %s\"vector0_%w_%w\";", schema_prefix(schema, prefix), table_name, column_name);
 }
 
-static char *generate_memory_quant_table (const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
-    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "SELECT SUM(LENGTH(data)) FROM \"vector0_%w_%w\";", table_name, column_name);
+static char *generate_memory_quant_table (const char *schema, const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
+    char prefix[STATIC_SQL_SIZE];
+    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "SELECT SUM(LENGTH(data)) FROM %s\"vector0_%w_%w\";", schema_prefix(schema, prefix), table_name, column_name);
 }
 
-static char *generate_insert_quant_table (const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
-    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "INSERT INTO \"vector0_%w_%w\" (rowid1, rowid2, counter, data) VALUES (?, ?, ?, ?);", table_name, column_name);
+static char *generate_insert_quant_table (const char *schema, const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
+    char prefix[STATIC_SQL_SIZE];
+    return sqlite3_snprintf(STATIC_SQL_SIZE, sql, "INSERT INTO %s\"vector0_%w_%w\" (rowid1, rowid2, counter, data) VALUES (?, ?, ?, ?);", schema_prefix(schema, prefix), table_name, column_name);
 }
 
 static char *generate_quant_table_name (const char *table_name, const char *column_name, char sql[STATIC_SQL_SIZE]) {
@@ -1762,6 +1798,8 @@ void vector_context_free (void *p) {
             if (ctx->tables[i].t_name) sqlite3_free(ctx->tables[i].t_name);
             if (ctx->tables[i].c_name) sqlite3_free(ctx->tables[i].c_name);
             if (ctx->tables[i].pk_name) sqlite3_free(ctx->tables[i].pk_name);
+            if (ctx->tables[i].s_name) sqlite3_free(ctx->tables[i].s_name);
+            if (ctx->tables[i].s_file) sqlite3_free(ctx->tables[i].s_file);
             preload_index_release(ctx->tables[i].preloaded);
             table_context_free_turbo_cache(&ctx->tables[i]);
         }
@@ -1781,7 +1819,61 @@ table_context *vector_context_lookup (vector_context *ctx, const char *table_nam
     return NULL;
 }
 
-void vector_context_add (sqlite3_context *context, vector_context *ctx, const char *table_name, const char *column_name, vector_options *options) {
+// the column a scan reports as the rowid: "rowid", or the INTEGER primary key of a
+// WITHOUT ROWID table (NULL, with the error set, when there is no usable one)
+static char *table_context_primary_key (sqlite3_context *context, const char *schema, const char *table_name) {
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    bool is_without_rowid = sqlite_table_is_without_rowid(db, schema, table_name);
+    char *prikey = (is_without_rowid == false) ? sqlite_strdup("rowid") : sqlite_get_int_prikey_column(db, schema, table_name);
+    
+    // sanity check primary key
+    if (!prikey) {
+        (is_without_rowid) ? context_result_error(context, SQLITE_ERROR, "WITHOUT ROWID table '%s' must have exactly one PRIMARY KEY column of type INTEGER", table_name) : context_result_error(context, SQLITE_NOMEM, "Out of memory: unable to duplicate rowid column name");
+    }
+    return prikey;
+}
+
+static int table_context_load_metadata (sqlite3_context *context, table_context *t_ctx) {
+    int rc = sqlite_unserialize(context, t_ctx);
+    if (rc != SQLITE_OK) {
+        context_result_error(context, rc, "Unable to load vector metadata for '%s.%s'", t_ctx->t_name, t_ctx->c_name);
+        return rc;
+    }
+    if (t_ctx->options.q_type == VECTOR_QUANT_TURBO) {
+        int bits = t_ctx->options.q_bits;
+        int dim = t_ctx->options.v_dim;
+        rc = table_context_ensure_turbo_codebook(t_ctx, bits, dim);
+        if (rc == SQLITE_OK) rc = table_context_ensure_turbo_plan(t_ctx, dim);
+        if (rc != SQLITE_OK) context_result_error(context, rc, "Unable to initialize TurboQuant cache for '%s.%s'", t_ctx->t_name, t_ctx->c_name);
+    }
+    return rc;
+}
+
+// remember which file the sourcedb name pointed at when its metadata was read
+static int table_context_mark_source (sqlite3_context *context, table_context *t_ctx) {
+    if (!t_ctx->s_name) return SQLITE_OK;
+    const char *file = sqlite3_db_filename(sqlite3_context_db_handle(context), t_ctx->s_name);
+    t_ctx->s_file = sqlite_strdup(file ? file : "");
+    if (!t_ctx->s_file) {
+        context_result_error(context, SQLITE_NOMEM, "Out of memory: unable to duplicate database file name");
+        return SQLITE_NOMEM;
+    }
+    return SQLITE_OK;
+}
+
+// An entry with a sourcedb describes the file that was attached under that name when
+// vector_init last ran. Once the name is detached, or points at another file, the entry
+// must not be used: one database's quantization scale and offset applied to another's
+// index give wrong distances and no error. Returns NULL when the entry can be used.
+static const char *table_context_source_error (sqlite3 *db, const table_context *t_ctx) {
+    if (!t_ctx->s_name) return NULL;
+    const char *file = sqlite3_db_filename(db, t_ctx->s_name);
+    if (!file) return "is not attached";
+    if (!t_ctx->s_file || strcmp(file, t_ctx->s_file) != 0) return "is not the one vector_init read: call vector_init again after ATTACH";
+    return NULL;
+}
+
+void vector_context_add (sqlite3_context *context, vector_context *ctx, const char *table_name, const char *column_name, const char *schema, vector_options *options) {
     // check if there is a free slot
     if (ctx->table_count >= MAX_TABLES) {
         context_result_error(context, SQLITE_ERROR, "Cannot add table: maximum number of allowed tables reached (%d)", MAX_TABLES);
@@ -1790,23 +1882,20 @@ void vector_context_add (sqlite3_context *context, vector_context *ctx, const ch
     
     char *t_name = sqlite_strdup(table_name);
     char *c_name = sqlite_strdup(column_name);
-    if (!t_name || !c_name) {
+    char *s_name = sqlite_strdup(schema);
+    if (!t_name || !c_name || (schema && !s_name)) {
         context_result_error(context, SQLITE_NOMEM, "Out of memory: unable to duplicate table or column name");
         if (t_name) sqlite3_free(t_name);
         if (c_name) sqlite3_free(c_name);
+        if (s_name) sqlite3_free(s_name);
         return;
     }
     
-    char *prikey = NULL;
-    sqlite3 *db = sqlite3_context_db_handle(context);
-    bool is_without_rowid = sqlite_table_is_without_rowid(db, table_name);
-    prikey = (is_without_rowid == false) ? sqlite_strdup("rowid") : sqlite_get_int_prikey_column(db, table_name);
-
-    // sanity check primary key
+    char *prikey = table_context_primary_key(context, schema, table_name);
     if (!prikey) {
-        (is_without_rowid) ? context_result_error(context, SQLITE_ERROR, "WITHOUT ROWID table '%s' must have exactly one PRIMARY KEY column of type INTEGER", table_name) : context_result_error(context, SQLITE_NOMEM, "Out of memory: unable to duplicate rowid column name");
         sqlite3_free(t_name);
         sqlite3_free(c_name);
+        if (s_name) sqlite3_free(s_name);
         return;
     }
     
@@ -1814,21 +1903,35 @@ void vector_context_add (sqlite3_context *context, vector_context *ctx, const ch
     ctx->tables[index].t_name = t_name;
     ctx->tables[index].c_name = c_name;
     ctx->tables[index].pk_name = prikey;
+    ctx->tables[index].s_name = s_name;
     ctx->tables[index].options = *options;
     ctx->table_count++;
     
-    int rc = sqlite_unserialize(context, &ctx->tables[index]);
-    if (rc != SQLITE_OK) {
-        context_result_error(context, rc, "Unable to load vector metadata for '%s.%s'", table_name, column_name);
-        return;
-    }
-    if (ctx->tables[index].options.q_type == VECTOR_QUANT_TURBO) {
-        int bits = ctx->tables[index].options.q_bits;
-        int dim = ctx->tables[index].options.v_dim;
-        rc = table_context_ensure_turbo_codebook(&ctx->tables[index], bits, dim);
-        if (rc == SQLITE_OK) rc = table_context_ensure_turbo_plan(&ctx->tables[index], dim);
-        if (rc != SQLITE_OK) context_result_error(context, rc, "Unable to initialize TurboQuant cache for '%s.%s'", table_name, column_name);
-    }
+    if (table_context_load_metadata(context, &ctx->tables[index]) != SQLITE_OK) return;
+    table_context_mark_source(context, &ctx->tables[index]);
+}
+
+// vector_init on an entry with a sourcedb: the name may now point at another file, so
+// everything vector_context_add() read is read again, and a preloaded copy of the
+// previous file's index is dropped. Until this succeeds the entry refuses scans.
+static void table_context_reload (sqlite3_context *context, table_context *t_ctx, vector_options *options) {
+    if (t_ctx->s_file) sqlite3_free(t_ctx->s_file);
+    t_ctx->s_file = NULL;
+    
+    // scans already walking the old copy keep their own reference
+    preload_index_install(t_ctx, NULL);
+    
+    char *prikey = table_context_primary_key(context, t_ctx->s_name, t_ctx->t_name);
+    if (!prikey) return;
+    if (t_ctx->pk_name) sqlite3_free(t_ctx->pk_name);
+    t_ctx->pk_name = prikey;
+    
+    // as a new entry starts: the options of this call, then what the database records
+    t_ctx->options = *options;
+    t_ctx->scale = 0.0f;
+    t_ctx->offset = 0.0f;
+    if (table_context_load_metadata(context, t_ctx) != SQLITE_OK) return;
+    table_context_mark_source(context, t_ctx);
 }
 
 void vector_options_init (vector_options *options) {
@@ -1849,10 +1952,10 @@ vector_options vector_options_create (void) {
 
 // MARK: - Public -
 
-static int vector_serialize_quantization (sqlite3 *db, const char *table_name, const char *column_name, uint32_t nrows, uint8_t *data, ptrdiff_t data_size, int64_t min_rowid, int64_t max_rowid) {
+static int vector_serialize_quantization (sqlite3 *db, const char *schema, const char *table_name, const char *column_name, uint32_t nrows, uint8_t *data, ptrdiff_t data_size, int64_t min_rowid, int64_t max_rowid) {
     
     char sql[STATIC_SQL_SIZE];
-    generate_insert_quant_table(table_name, column_name, sql);
+    generate_insert_quant_table(schema, table_name, column_name, sql);
     
     sqlite3_stmt *vm = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
@@ -1887,6 +1990,7 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
     uint32_t tot_processed = 0;
     
     const char *pk_name = t_ctx->pk_name;
+    const char *schema = t_ctx->s_name;
     int dim = t_ctx->options.v_dim;
     vector_type type = t_ctx->options.v_type;
     float *turbo_values = NULL;
@@ -1925,7 +2029,8 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
     
     // max_memory == 0 means use all required memory
     if (max_memory == 0) {
-        sqlite3_snprintf(sizeof(sql), sql, "SELECT COUNT(*) FROM \"%w\";", table_name);
+        char prefix[STATIC_SQL_SIZE];
+        sqlite3_snprintf(sizeof(sql), sql, "SELECT COUNT(*) FROM %s\"%w\";", schema_prefix(schema, prefix), table_name);
         // named apart from the caller's out-parameter, which it used to shadow
         int64_t nrows = sqlite_read_int64(db, sql);
         max_memory = (nrows == 0) ? DEFAULT_MAX_MEMORY : (uint64_t)nrows * (uint64_t)q_size;
@@ -1957,7 +2062,7 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
     if (!data) goto vector_rebuild_quantization_cleanup;
         
     // SELECT rowid, embedding FROM table
-    generate_select_from_table(table_name, column_name, pk_name, sql);
+    generate_select_from_table(schema, table_name, column_name, pk_name, sql);
     rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto vector_rebuild_quantization_cleanup;
     
@@ -2135,7 +2240,7 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
         
         if (n_processed == max_vectors) {
             size_t batch_size = data - original;  // compute actual bytes used
-            rc = vector_serialize_quantization(db, table_name, column_name, n_processed, original, batch_size, min_rowid, max_rowid);
+            rc = vector_serialize_quantization(db, schema, table_name, column_name, n_processed, original, batch_size, min_rowid, max_rowid);
             if (rc != SQLITE_OK) goto vector_rebuild_quantization_cleanup;
             n_processed = 0;
             data = original;
@@ -2145,7 +2250,7 @@ static int vector_rebuild_quantization (sqlite3_context *context, const char *ta
     // handle remaining vectors
     if (n_processed > 0 && rc == SQLITE_OK) {
         size_t batch_size = data - original;
-        rc = vector_serialize_quantization(db, table_name, column_name, n_processed, original, batch_size, min_rowid, max_rowid);
+        rc = vector_serialize_quantization(db, schema, table_name, column_name, n_processed, original, batch_size, min_rowid, max_rowid);
     }
     
 vector_rebuild_quantization_cleanup:
@@ -2171,6 +2276,13 @@ static void vector_quantize_preload (sqlite3_context *context, int argc, sqlite3
         return;
     }
     
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    const char *source_error = table_context_source_error(db, t_ctx);
+    if (source_error) {
+        context_result_error(context, SQLITE_ERROR, "Database '%s' of '%s.%s' %s", t_ctx->s_name, table_name, column_name, source_error);
+        return;
+    }
+    
     // drop the previous preload: scans already walking it keep their own reference
     preload_index_install(t_ctx, NULL);
 
@@ -2184,8 +2296,7 @@ static void vector_quantize_preload (sqlite3_context *context, int argc, sqlite3
     }
     
     char sql[STATIC_SQL_SIZE];
-    generate_memory_quant_table(table_name, column_name, sql);
-    sqlite3 *db = sqlite3_context_db_handle(context);
+    generate_memory_quant_table(t_ctx->s_name, table_name, column_name, sql);
     sqlite3_int64 required = sqlite_read_int64(db, sql);
     if (required <= 0) {
         context_result_error(context, SQLITE_ERROR, "Unable to read data from database. Ensure that vector_quantize() has been called before using vector_quantize_preload()");
@@ -2200,7 +2311,7 @@ static void vector_quantize_preload (sqlite3_context *context, int argc, sqlite3
     uint8_t *buffer = idx->data;
     
     sqlite3_stmt *vm = NULL;
-    generate_select_quant_table(table_name, column_name, sql);
+    generate_select_quant_table(t_ctx->s_name, table_name, column_name, sql);
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) {
         context_result_error(context, rc, "Internal statement error: %s", sqlite3_errmsg(db));
@@ -2268,6 +2379,13 @@ static int vector_quantize (sqlite3_context *context, const char *table_name, co
     int rc = SQLITE_ERROR;
     char sql[STATIC_SQL_SIZE];
     sqlite3 *db = sqlite3_context_db_handle(context);
+    const char *schema = t_ctx->s_name;
+    
+    const char *source_error = table_context_source_error(db, t_ctx);
+    if (source_error) {
+        context_result_error(context, SQLITE_ERROR, "Database '%s' of '%s.%s' %s", schema, table_name, column_name, source_error);
+        return SQLITE_ERROR;
+    }
     
     // vector_rebuild_quantization() writes q_type/q_bits/scale/offset into t_ctx before
     // the pass that can still fail, and the cleanup path below rolls the shadow table
@@ -2284,13 +2402,21 @@ static int vector_quantize (sqlite3_context *context, const char *table_name, co
     if (rc != SQLITE_OK) goto quantize_cleanup;
     savepoint_open = true;
     
-    generate_drop_quant_table(table_name, column_name, sql);
+    generate_drop_quant_table(schema, table_name, column_name, sql);
     rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
     if (rc != SQLITE_OK) goto quantize_cleanup;
     
-    generate_create_quant_table(table_name, column_name, sql);
+    generate_create_quant_table(schema, table_name, column_name, sql);
     rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
     if (rc != SQLITE_OK) goto quantize_cleanup;
+    
+    // the metadata goes next to the index; main's table is made when the extension loads
+    if (schema) {
+        char prefix[STATIC_SQL_SIZE];
+        sqlite3_snprintf(sizeof(sql), sql, "CREATE TABLE IF NOT EXISTS %s_sqliteai_vector " VECTOR_INTERNAL_COLUMNS ";", schema_prefix(schema, prefix));
+        rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+        if (rc != SQLITE_OK) goto quantize_cleanup;
+    }
     
     vector_options options = t_ctx->options; // t_ctx guarantees to exist
     bool res = parse_keyvalue_string(context, arg_options, vector_keyvalue_callback, &options);
@@ -2302,13 +2428,13 @@ static int vector_quantize (sqlite3_context *context, const char *table_name, co
     if (rc != SQLITE_OK) goto quantize_cleanup;
     
     // serialize quantization options
-    rc = sqlite_serialize(context, table_name, column_name, SQLITE_INTEGER, OPTION_KEY_QUANTTYPE, t_ctx->options.q_type, 0);
+    rc = sqlite_serialize(context, schema, table_name, column_name, SQLITE_INTEGER, OPTION_KEY_QUANTTYPE, t_ctx->options.q_type, 0);
     if (rc != SQLITE_OK) goto quantize_cleanup;
-    rc = sqlite_serialize(context, table_name, column_name, SQLITE_INTEGER, OPTION_KEY_QUANTBITS, t_ctx->options.q_bits, 0);
+    rc = sqlite_serialize(context, schema, table_name, column_name, SQLITE_INTEGER, OPTION_KEY_QUANTBITS, t_ctx->options.q_bits, 0);
     if (rc != SQLITE_OK) goto quantize_cleanup;
-    rc = sqlite_serialize(context, table_name, column_name, SQLITE_FLOAT, OPTION_KEY_QUANTSCALE, 0, t_ctx->scale);
+    rc = sqlite_serialize(context, schema, table_name, column_name, SQLITE_FLOAT, OPTION_KEY_QUANTSCALE, 0, t_ctx->scale);
     if (rc != SQLITE_OK) goto quantize_cleanup;
-    rc = sqlite_serialize(context, table_name, column_name, SQLITE_FLOAT, OPTION_KEY_QUANTOFFSET, 0, t_ctx->offset);
+    rc = sqlite_serialize(context, schema, table_name, column_name, SQLITE_FLOAT, OPTION_KEY_QUANTOFFSET, 0, t_ctx->offset);
     if (rc != SQLITE_OK) goto quantize_cleanup;
     
     rc = sqlite3_exec(db, "RELEASE quantize;", NULL, NULL, NULL);
@@ -2391,10 +2517,18 @@ static void vector_quantize_memory (sqlite3_context *context, int argc, sqlite3_
     const char *table_name = (const char *)sqlite3_value_text(argv[0]);
     const char *column_name = (const char *)sqlite3_value_text(argv[1]);
     
-    char sql[STATIC_SQL_SIZE];
-    generate_memory_quant_table(table_name, column_name, sql);
-    
+    // reads the database vector_init named for this table, if it named one
+    table_context *t_ctx = vector_context_lookup((vector_context *)sqlite3_user_data(context), table_name, column_name);
     sqlite3 *db = sqlite3_context_db_handle(context);
+    const char *source_error = t_ctx ? table_context_source_error(db, t_ctx) : NULL;
+    if (source_error) {
+        context_result_error(context, SQLITE_ERROR, "Database '%s' of '%s.%s' %s", t_ctx->s_name, table_name, column_name, source_error);
+        return;
+    }
+    
+    char sql[STATIC_SQL_SIZE];
+    generate_memory_quant_table(t_ctx ? t_ctx->s_name : NULL, table_name, column_name, sql);
+    
     sqlite3_int64 memory = sqlite_read_int64(db, sql);
     sqlite3_result_int64(context, memory);
 }
@@ -2410,14 +2544,22 @@ static void vector_quantize_cleanup (sqlite3_context *context, int argc, sqlite3
     table_context *t_ctx = vector_context_lookup(v_ctx, table_name, column_name);
     if (!t_ctx) return; // if no table context exists then do nothing
 
+    // the index to drop is the one in the file vector_init read, not another file attached
+    // under the same name since
+    sqlite3 *db = sqlite3_context_db_handle(context);
+    const char *source_error = table_context_source_error(db, t_ctx);
+    if (source_error) {
+        context_result_error(context, SQLITE_ERROR, "Database '%s' of '%s.%s' %s", t_ctx->s_name, table_name, column_name, source_error);
+        return;
+    }
+
     // release any memory used in quantization: scans still walking the index keep it
     // alive through their own reference and free it when they are done
     preload_index_install(t_ctx, NULL);
 
     // drop quant table (if any)
     char sql[STATIC_SQL_SIZE];
-    sqlite3 *db = sqlite3_context_db_handle(context);
-    generate_drop_quant_table(table_name, column_name, sql);
+    generate_drop_quant_table(t_ctx->s_name, table_name, column_name, sql);
     sqlite3_exec(db, sql, NULL, NULL, NULL);
 }
 
@@ -2752,6 +2894,10 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
     if (!t_ctx) {
         return sqlite_vtab_set_error(&vtab->base, "%s: unable to retrieve context", fname);
     }
+    const char *source_error = table_context_source_error(vtab->db, t_ctx);
+    if (source_error) {
+        return sqlite_vtab_set_error(&vtab->base, "%s: database '%s' of '%s.%s' %s", fname, t_ctx->s_name, table_name, column_name, source_error);
+    }
     
     const void *vector = NULL;
     bool vector_allocated = false;
@@ -2778,7 +2924,7 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
     if (quantized) {
         char buffer[STATIC_SQL_SIZE];
         char *name = generate_quant_table_name(table_name, column_name, buffer);
-        if (!name || !sqlite_table_exists(vtab->db, name)) {
+        if (!name || !sqlite_table_exists(vtab->db, t_ctx->s_name, name)) {
             sqlite_vtab_set_error(&vtab->base, "Quantization table not found for table '%s' and column '%s'. Ensure that vector_quantize() has been called before using vector_quantize_scan()", table_name, column_name);
             if (vector_allocated) sqlite3_free((void *)vector);
             return SQLITE_ERROR;
@@ -3253,7 +3399,8 @@ static int vFullScanRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1
     const char *table_name = c->table->t_name;
     int dimension = c->table->options.v_dim;
     
-    char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\";", pk_name, col_name, table_name);
+    char prefix[STATIC_SQL_SIZE];
+    char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM %s\"%w\";", pk_name, col_name, schema_prefix(c->table->s_name, prefix), table_name);
     if (!sql) return SQLITE_NOMEM;
     
     sqlite3_stmt *vm = NULL;
@@ -3460,7 +3607,7 @@ static int vTurboRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
     }
 
     char sql[STATIC_SQL_SIZE];
-    generate_select_quant_table(c->table->t_name, c->table->c_name, sql);
+    generate_select_quant_table(c->table->s_name, c->table->t_name, c->table->c_name, sql);
     rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto cleanup;
 
@@ -3537,7 +3684,7 @@ static int vQuantRun (sqlite3 *db, vFullScanCursor *c, const void *v1, int v1siz
     #endif
     
     char sql[STATIC_SQL_SIZE];
-    generate_select_quant_table(c->table->t_name, c->table->c_name, sql);
+    generate_select_quant_table(c->table->s_name, c->table->t_name, c->table->c_name, sql);
     sqlite3_stmt *vm = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto vquant_run_cleanup;
@@ -3625,7 +3772,8 @@ static int vStreamScanCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v1
     c->stream.vsize = v1size;
     c->stream.vdim = dimension;
     
-    char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM \"%w\";", pk_name, col_name, table_name);
+    char prefix[STATIC_SQL_SIZE];
+    char *sql = sqlite3_mprintf("SELECT \"%w\", \"%w\" FROM %s\"%w\";", pk_name, col_name, schema_prefix(c->table->s_name, prefix), table_name);
     if (!sql) {
         sqlite3_free(v);
         c->stream.vector = NULL;
@@ -3721,7 +3869,7 @@ static int vStreamTurboCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
     }
 
     char sql[STATIC_SQL_SIZE];
-    generate_select_quant_table(c->table->t_name, c->table->c_name, sql);
+    generate_select_quant_table(c->table->s_name, c->table->t_name, c->table->c_name, sql);
     sqlite3_stmt *vm = NULL;
     rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) {
@@ -3813,7 +3961,7 @@ static int vStreamQuantCursorRun (sqlite3 *db, vFullScanCursor *c, const void *v
     }
     
     char sql[STATIC_SQL_SIZE];
-    generate_select_quant_table(c->table->t_name, c->table->c_name, sql);
+    generate_select_quant_table(c->table->s_name, c->table->t_name, c->table->c_name, sql);
     sqlite3_stmt *vm = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &vm, NULL);
     if (rc != SQLITE_OK) goto cleanup;
@@ -3888,6 +4036,20 @@ static sqlite3_module vQuantScanModule = {
 
 // MARK: -
 
+// sourcedb=<schema>: the table is in that attached database (or main, or temp)
+static bool vector_sourcedb_callback (sqlite3_context *context, void *xdata, const char *key, int key_len, const char *value, int value_len) {
+    if (!key || !KEY_MATCH(OPTION_KEY_SOURCEDB)) return true;
+    
+    char **sourcedb = (char **)xdata;
+    if (*sourcedb) sqlite3_free(*sourcedb);
+    *sourcedb = NULL;
+    if (!value || value_len == 0) return context_result_error(context, SQLITE_ERROR, "Invalid sourcedb: expected the name of an attached database");
+    
+    *sourcedb = sqlite3_mprintf("%.*s", value_len, value);
+    if (!*sourcedb) return context_result_error(context, SQLITE_NOMEM, "Out of memory: unable to duplicate sourcedb name");
+    return true;
+}
+
 static void vector_init (sqlite3_context *context, int argc, sqlite3_value **argv) {
     int types[] = {SQLITE_TEXT, SQLITE_TEXT, SQLITE_TEXT};
     if (sanity_check_args(context, "vector_init", argc, argv, 3, types) == false) return;
@@ -3896,28 +4058,36 @@ static void vector_init (sqlite3_context *context, int argc, sqlite3_value **arg
     const char *column_name = (const char *)sqlite3_value_text(argv[1]);
     const char *arg_options = (const char *)sqlite3_value_text(argv[2]);
     
+    // the database the table is in, when the options name one
+    char *sourcedb = NULL;
+    if (parse_keyvalue_string(context, arg_options, vector_sourcedb_callback, &sourcedb) == false) goto cleanup;
+    if (sourcedb && sqlite3_db_filename(sqlite3_context_db_handle(context), sourcedb) == NULL) {
+        context_result_error(context, SQLITE_ERROR, "Database '%s' named by sourcedb is not attached", sourcedb);
+        goto cleanup;
+    }
+    
     // sanity check table and column
-    if (sqlite_sanity_check(context, table_name, column_name) == false) return;
+    if (sqlite_sanity_check(context, sourcedb, table_name, column_name) == false) goto cleanup;
     
     // parse options
     vector_options options = vector_options_create();
     bool rc = parse_keyvalue_string(context, arg_options, vector_keyvalue_callback, &options);
-    if (rc == false) return;
+    if (rc == false) goto cleanup;
     
     // sanity check mandatory fields
     if (options.v_type == 0) {
         context_result_error(context, SQLITE_ERROR, "Vector type value is mandatory in vector_init");
-        return;
+        goto cleanup;
     }
     
     if (options.v_dim == 0) {
         context_result_error(context, SQLITE_ERROR, "Vector dimension value is mandatory in vector_init");
-        return;
+        goto cleanup;
     }
     
     if (vector_distance_is_supported(options.v_distance, options.v_type) == false) {
         context_result_error(context, SQLITE_ERROR, "Distance '%s' is not supported for vector type '%s'", vector_distance_to_name(options.v_distance), vector_type_to_name(options.v_type));
-        return;
+        goto cleanup;
     }
     
     // check if table is already loaded
@@ -3927,24 +4097,39 @@ static void vector_init (sqlite3_context *context, int argc, sqlite3_value **arg
         // sanity check
         if (options.v_dim != t_ctx->options.v_dim) {
             context_result_error(context, SQLITE_ERROR, "Inconsistent vector dimension for '%s.%s': existing=%d, provided=%d", table_name, column_name, t_ctx->options.v_dim, options.v_dim);
-            return;
+            goto cleanup;
         }
         
         if (options.v_type != t_ctx->options.v_type) {
             context_result_error(context, SQLITE_ERROR, "Inconsistent vector type for '%s.%s': existing=%s, provided=%s", table_name, column_name, vector_type_to_name(t_ctx->options.v_type), vector_type_to_name(options.v_type));
-            return;
+            goto cleanup;
         }
         
         if (options.v_normalized != t_ctx->options.v_normalized) {
             context_result_error(context, SQLITE_ERROR, "Inconsistent normalization flag for '%s.%s': existing=%s, provided=%s", table_name, column_name, t_ctx->options.v_normalized ? "true" : "false", options.v_normalized ? "true" : "false");
-            return;
+            goto cleanup;
         }
         
+        // a connection keeps one entry per table and column, and the scans name only
+        // those two: the entry stays with the database its first vector_init named
+        bool same_source = (sourcedb == NULL) ? (t_ctx->s_name == NULL) : (t_ctx->s_name != NULL && strcasecmp(sourcedb, t_ctx->s_name) == 0);
+        if (!same_source) {
+            if (t_ctx->s_name) context_result_error(context, SQLITE_ERROR, "'%s.%s' is already initialized with sourcedb=%s in this connection", table_name, column_name, t_ctx->s_name);
+            else context_result_error(context, SQLITE_ERROR, "'%s.%s' is already initialized without sourcedb in this connection", table_name, column_name);
+            goto cleanup;
+        }
+        
+        // the database under a sourcedb name may be another file than last time
+        if (sourcedb) table_context_reload(context, t_ctx, &options);
+        
         // no need to add a new entry
-        return;
+        goto cleanup;
     }
     
-    vector_context_add(context, v_ctx, table_name, column_name, &options);
+    vector_context_add(context, v_ctx, table_name, column_name, sourcedb, &options);
+    
+cleanup:
+    if (sourcedb) sqlite3_free(sourcedb);
 }
 
 static void vector_version (sqlite3_context *context, int argc, sqlite3_value **argv) {
