@@ -38,11 +38,23 @@ turbo_lut_dot_function_t turbo_lut_dot_function = NULL;
         }                                                 \
     } while (0)
 
+static inline float load_f32_at (const uint8_t *base, int index) {
+    float v;
+    memcpy(&v, base + (size_t)index * sizeof(v), sizeof(v));
+    return v;
+}
+
+static inline uint16_t load_u16_at (const uint8_t *base, int index) {
+    uint16_t v;
+    memcpy(&v, base + (size_t)index * sizeof(v), sizeof(v));
+    return v;
+}
+
 // MARK: FLOAT32 -
 
 float float32_distance_l2_impl_cpu (const void *v1, const void *v2, int n, bool use_sqrt) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
     
     float sum_sq = 0.0f;
     int i = 0;
@@ -50,17 +62,17 @@ float float32_distance_l2_impl_cpu (const void *v1, const void *v2, int n, bool 
     if (n >= 4) {
         // unroll the loop 4 times
         for (; i <= n - 4; i += 4) {
-            float d0 = a[i] - b[i];
-            float d1 = a[i+1] - b[i+1];
-            float d2 = a[i+2] - b[i+2];
-            float d3 = a[i+3] - b[i+3];
+            float d0 = load_f32_at(a, i) - load_f32_at(b, i);
+            float d1 = load_f32_at(a, i+1) - load_f32_at(b, i+1);
+            float d2 = load_f32_at(a, i+2) - load_f32_at(b, i+2);
+            float d3 = load_f32_at(a, i+3) - load_f32_at(b, i+3);
             sum_sq += d0*d0 + d1*d1 + d2*d2 + d3*d3;
         }
     }
     
     // tail loop
     for (; i < n; i++) {
-        float d = a[i] - b[i];
+        float d = load_f32_at(a, i) - load_f32_at(b, i);
         sum_sq += d * d;
     }
     
@@ -76,8 +88,8 @@ float float32_distance_l2_squared_cpu (const void *v1, const void *v2, int n) {
 }
 
 float float32_distance_cosine_cpu (const void *v1, const void *v2, int n) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
     
     float dot = 0.0f;
     float norm_x = 0.0f;
@@ -86,10 +98,10 @@ float float32_distance_cosine_cpu (const void *v1, const void *v2, int n) {
     
     // unroll the loop 4 times
     for (; i <= n - 4; i += 4) {
-        float x0 = a[i],     y0 = b[i];
-        float x1 = a[i + 1], y1 = b[i + 1];
-        float x2 = a[i + 2], y2 = b[i + 2];
-        float x3 = a[i + 3], y3 = b[i + 3];
+        float x0 = load_f32_at(a, i),     y0 = load_f32_at(b, i);
+        float x1 = load_f32_at(a, i + 1), y1 = load_f32_at(b, i + 1);
+        float x2 = load_f32_at(a, i + 2), y2 = load_f32_at(b, i + 2);
+        float x3 = load_f32_at(a, i + 3), y3 = load_f32_at(b, i + 3);
         
         dot     += x0*y0 + x1*y1 + x2*y2 + x3*y3;
         norm_x  += x0*x0 + x1*x1 + x2*x2 + x3*x3;
@@ -98,8 +110,8 @@ float float32_distance_cosine_cpu (const void *v1, const void *v2, int n) {
     
     // tail loop
     for (; i < n; i++) {
-        float x = a[i];
-        float y = b[i];
+        float x = load_f32_at(a, i);
+        float y = load_f32_at(b, i);
         dot    += x * y;
         norm_x += x * x;
         norm_y += y * y;
@@ -117,25 +129,25 @@ float float32_distance_cosine_cpu (const void *v1, const void *v2, int n) {
 }
 
 float float32_distance_dot_cpu (const void *v1, const void *v2, int n) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
     
     float dot = 0.0f;
     int i = 0;
     
     // unroll the loop 4 times
     for (; i <= n - 4; i += 4) {
-        float x0 = a[i],     y0 = b[i];
-        float x1 = a[i + 1], y1 = b[i + 1];
-        float x2 = a[i + 2], y2 = b[i + 2];
-        float x3 = a[i + 3], y3 = b[i + 3];
+        float x0 = load_f32_at(a, i),     y0 = load_f32_at(b, i);
+        float x1 = load_f32_at(a, i + 1), y1 = load_f32_at(b, i + 1);
+        float x2 = load_f32_at(a, i + 2), y2 = load_f32_at(b, i + 2);
+        float x3 = load_f32_at(a, i + 3), y3 = load_f32_at(b, i + 3);
         dot += x0*y0 + x1*y1 + x2*y2 + x3*y3;
     }
     
     // tail loop
     for (; i < n; i++) {
-        float x = a[i];
-        float y = b[i];
+        float x = load_f32_at(a, i);
+        float y = load_f32_at(b, i);
         dot += x * y;
     }
     
@@ -143,23 +155,23 @@ float float32_distance_dot_cpu (const void *v1, const void *v2, int n) {
 }
 
 float float32_distance_l1_cpu (const void *v1, const void *v2, int n) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
     
     float sum = 0.0f;
     int i = 0;
 
     // unroll the loop 4 times
     for (; i <= n - 4; i += 4) {
-        sum += fabsf(a[i]     - b[i]);
-        sum += fabsf(a[i + 1] - b[i + 1]);
-        sum += fabsf(a[i + 2] - b[i + 2]);
-        sum += fabsf(a[i + 3] - b[i + 3]);
+        sum += fabsf(load_f32_at(a, i)     - load_f32_at(b, i));
+        sum += fabsf(load_f32_at(a, i + 1) - load_f32_at(b, i + 1));
+        sum += fabsf(load_f32_at(a, i + 2) - load_f32_at(b, i + 2));
+        sum += fabsf(load_f32_at(a, i + 3) - load_f32_at(b, i + 3));
     }
 
     // tail loop
     for (; i < n; ++i) {
-        sum += fabsf(a[i] - b[i]);
+        sum += fabsf(load_f32_at(a, i) - load_f32_at(b, i));
     }
 
     return sum;
@@ -169,8 +181,8 @@ float float32_distance_l1_cpu (const void *v1, const void *v2, int n) {
 
 // Overflow/underflow-safe L2 using LASSQ, unrolled by 4
 static inline float bfloat16_distance_l2_impl_cpu (const void *v1, const void *v2, int n, bool use_sqrt) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
     
     double scale = 0.0;
     double ssq   = 1.0;
@@ -178,10 +190,10 @@ static inline float bfloat16_distance_l2_impl_cpu (const void *v1, const void *v
     
     // unrolled main loop (x4)
     for (; i <= n - 4; i += 4) {
-        float x0 = bfloat16_to_float32(a[i    ]), y0 = bfloat16_to_float32(b[i    ]);
-        float x1 = bfloat16_to_float32(a[i + 1]), y1 = bfloat16_to_float32(b[i + 1]);
-        float x2 = bfloat16_to_float32(a[i + 2]), y2 = bfloat16_to_float32(b[i + 2]);
-        float x3 = bfloat16_to_float32(a[i + 3]), y3 = bfloat16_to_float32(b[i + 3]);
+        float x0 = bfloat16_to_float32(load_u16_at(a, i    )), y0 = bfloat16_to_float32(load_u16_at(b, i    ));
+        float x1 = bfloat16_to_float32(load_u16_at(a, i + 1)), y1 = bfloat16_to_float32(load_u16_at(b, i + 1));
+        float x2 = bfloat16_to_float32(load_u16_at(a, i + 2)), y2 = bfloat16_to_float32(load_u16_at(b, i + 2));
+        float x3 = bfloat16_to_float32(load_u16_at(a, i + 3)), y3 = bfloat16_to_float32(load_u16_at(b, i + 3));
         
         float d0f = x0 - y0, d1f = x1 - y1, d2f = x2 - y2, d3f = x3 - y3;
         
@@ -193,7 +205,7 @@ static inline float bfloat16_distance_l2_impl_cpu (const void *v1, const void *v
     }
     
     for (; i < n; ++i) {
-        float d = bfloat16_to_float32(a[i]) - bfloat16_to_float32(b[i]);
+        float d = bfloat16_to_float32(load_u16_at(a, i)) - bfloat16_to_float32(load_u16_at(b, i));
         if (isinf(d)) return INFINITY;
         if (!isnan(d)) LASSQ_UPDATE(fabs((double)d));
     }
@@ -212,18 +224,18 @@ float bfloat16_distance_l2_squared_cpu (const void *v1, const void *v2, int n) {
 }
 
 float bfloat16_distance_cosine_cpu(const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     float dot = 0.0f, norm_x = 0.0f, norm_y = 0.0f;
     int i = 0;
 
     // unroll the loop 4 times
     for (; i <= n - 4; i += 4) {
-        float x0 = bfloat16_to_float32(a[i    ]), y0 = bfloat16_to_float32(b[i    ]);
-        float x1 = bfloat16_to_float32(a[i + 1]), y1 = bfloat16_to_float32(b[i + 1]);
-        float x2 = bfloat16_to_float32(a[i + 2]), y2 = bfloat16_to_float32(b[i + 2]);
-        float x3 = bfloat16_to_float32(a[i + 3]), y3 = bfloat16_to_float32(b[i + 3]);
+        float x0 = bfloat16_to_float32(load_u16_at(a, i    )), y0 = bfloat16_to_float32(load_u16_at(b, i    ));
+        float x1 = bfloat16_to_float32(load_u16_at(a, i + 1)), y1 = bfloat16_to_float32(load_u16_at(b, i + 1));
+        float x2 = bfloat16_to_float32(load_u16_at(a, i + 2)), y2 = bfloat16_to_float32(load_u16_at(b, i + 2));
+        float x3 = bfloat16_to_float32(load_u16_at(a, i + 3)), y3 = bfloat16_to_float32(load_u16_at(b, i + 3));
 
         // accumulate (fmaf may fuse on capable CPUs)
         dot    = fmaf(x0, y0, dot);
@@ -244,8 +256,8 @@ float bfloat16_distance_cosine_cpu(const void *v1, const void *v2, int n) {
 
     // tail loop
     for (; i < n; ++i) {
-        float x = bfloat16_to_float32(a[i]);
-        float y = bfloat16_to_float32(b[i]);
+        float x = bfloat16_to_float32(load_u16_at(a, i));
+        float y = bfloat16_to_float32(load_u16_at(b, i));
         dot    = fmaf(x, y, dot);
         norm_x = fmaf(x, x, norm_x);
         norm_y = fmaf(y, y, norm_y);
@@ -263,18 +275,18 @@ float bfloat16_distance_cosine_cpu(const void *v1, const void *v2, int n) {
 }
 
 float bfloat16_distance_dot_cpu (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
     
     float dot = 0.0f;
     int i = 0;
     
     // unroll the loop 4 times
     for (; i <= n - 4; i += 4) {
-        float x0 = bfloat16_to_float32(a[i    ]), y0 = bfloat16_to_float32(b[i    ]);
-        float x1 = bfloat16_to_float32(a[i + 1]), y1 = bfloat16_to_float32(b[i + 1]);
-        float x2 = bfloat16_to_float32(a[i + 2]), y2 = bfloat16_to_float32(b[i + 2]);
-        float x3 = bfloat16_to_float32(a[i + 3]), y3 = bfloat16_to_float32(b[i + 3]);
+        float x0 = bfloat16_to_float32(load_u16_at(a, i    )), y0 = bfloat16_to_float32(load_u16_at(b, i    ));
+        float x1 = bfloat16_to_float32(load_u16_at(a, i + 1)), y1 = bfloat16_to_float32(load_u16_at(b, i + 1));
+        float x2 = bfloat16_to_float32(load_u16_at(a, i + 2)), y2 = bfloat16_to_float32(load_u16_at(b, i + 2));
+        float x3 = bfloat16_to_float32(load_u16_at(a, i + 3)), y3 = bfloat16_to_float32(load_u16_at(b, i + 3));
         
         // fmaf often maps to a fused multiply-add, improving precision/speed
         dot = fmaf(x0, y0, dot);
@@ -285,8 +297,8 @@ float bfloat16_distance_dot_cpu (const void *v1, const void *v2, int n) {
     
     // tail loop
     for (; i < n; ++i) {
-        float x = bfloat16_to_float32(a[i]);
-        float y = bfloat16_to_float32(b[i]);
+        float x = bfloat16_to_float32(load_u16_at(a, i));
+        float y = bfloat16_to_float32(load_u16_at(b, i));
         dot = fmaf(x, y, dot);
     }
     
@@ -294,18 +306,18 @@ float bfloat16_distance_dot_cpu (const void *v1, const void *v2, int n) {
 }
 
 float bfloat16_distance_l1_cpu (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
     
     float sum = 0.0f;
     int i = 0;
     
     // unroll the loop 4 times
     for (; i <= n - 4; i += 4) {
-        float a0 = bfloat16_to_float32(a[i    ]), b0 = bfloat16_to_float32(b[i    ]);
-        float a1 = bfloat16_to_float32(a[i + 1]), b1 = bfloat16_to_float32(b[i + 1]);
-        float a2 = bfloat16_to_float32(a[i + 2]), b2 = bfloat16_to_float32(b[i + 2]);
-        float a3 = bfloat16_to_float32(a[i + 3]), b3 = bfloat16_to_float32(b[i + 3]);
+        float a0 = bfloat16_to_float32(load_u16_at(a, i    )), b0 = bfloat16_to_float32(load_u16_at(b, i    ));
+        float a1 = bfloat16_to_float32(load_u16_at(a, i + 1)), b1 = bfloat16_to_float32(load_u16_at(b, i + 1));
+        float a2 = bfloat16_to_float32(load_u16_at(a, i + 2)), b2 = bfloat16_to_float32(load_u16_at(b, i + 2));
+        float a3 = bfloat16_to_float32(load_u16_at(a, i + 3)), b3 = bfloat16_to_float32(load_u16_at(b, i + 3));
         
         sum += fabsf(a0 - b0);
         sum += fabsf(a1 - b1);
@@ -315,8 +327,8 @@ float bfloat16_distance_l1_cpu (const void *v1, const void *v2, int n) {
     
     // tail loop
     for (; i < n; ++i) {
-        float da = bfloat16_to_float32(a[i]);
-        float db = bfloat16_to_float32(b[i]);
+        float da = bfloat16_to_float32(load_u16_at(a, i));
+        float db = bfloat16_to_float32(load_u16_at(b, i));
         sum += fabsf(da - db);
     }
     
@@ -326,8 +338,8 @@ float bfloat16_distance_l1_cpu (const void *v1, const void *v2, int n) {
 // MARK: - FLOAT16 -
 
 static inline float float16_distance_l2_impl_cpu (const void *v1, const void *v2, int n, bool use_sqrt) {
-    const uint16_t *a = (const uint16_t *)v1;  /* float16 bits */
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;  /* float16 bits */
+    const uint8_t *b = (const uint8_t *)v2;
     
     double scale = 0.0;
     double ssq   = 1.0;
@@ -335,8 +347,8 @@ static inline float float16_distance_l2_impl_cpu (const void *v1, const void *v2
     
     /* main loop, unrolled by 4 */
     for (; i <= n - 4; i += 4) {
-        uint16_t a0=a[i], a1=a[i+1], a2=a[i+2], a3=a[i+3];
-        uint16_t b0=b[i], b1=b[i+1], b2=b[i+2], b3=b[i+3];
+        uint16_t a0=load_u16_at(a, i), a1=load_u16_at(a, i+1), a2=load_u16_at(a, i+2), a3=load_u16_at(a, i+3);
+        uint16_t b0=load_u16_at(b, i), b1=load_u16_at(b, i+1), b2=load_u16_at(b, i+2), b3=load_u16_at(b, i+3);
         
         /* If any pair involves an infinity not matched with same-signed infinity → +Inf */
         if ((f16_is_inf(a0)||f16_is_inf(b0)) && !(f16_is_inf(a0)&&f16_is_inf(b0)&&f16_sign(a0)==f16_sign(b0))) return INFINITY;
@@ -353,7 +365,7 @@ static inline float float16_distance_l2_impl_cpu (const void *v1, const void *v2
     
     /* tail */
     for (; i < n; ++i) {
-        uint16_t ai=a[i], bi=b[i];
+        uint16_t ai=load_u16_at(a, i), bi=load_u16_at(b, i);
         if ((f16_is_inf(ai)||f16_is_inf(bi)) && !(f16_is_inf(ai)&&f16_is_inf(bi)&&f16_sign(ai)==f16_sign(bi))) return INFINITY;
         if (f16_is_nan(ai) || f16_is_nan(bi)) continue;
         double d = (double)float16_to_float32(ai) - (double)float16_to_float32(bi);
@@ -374,15 +386,15 @@ float float16_distance_l2_squared_cpu (const void *v1, const void *v2, int n) {
 }
 
 float float16_distance_l1_cpu (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     double sum = 0.0;
     int i = 0;
 
     for (; i <= n - 4; i += 4) {
-        uint16_t a0=a[i], a1=a[i+1], a2=a[i+2], a3=a[i+3];
-        uint16_t b0=b[i], b1=b[i+1], b2=b[i+2], b3=b[i+3];
+        uint16_t a0=load_u16_at(a, i), a1=load_u16_at(a, i+1), a2=load_u16_at(a, i+2), a3=load_u16_at(a, i+3);
+        uint16_t b0=load_u16_at(b, i), b1=load_u16_at(b, i+1), b2=load_u16_at(b, i+2), b3=load_u16_at(b, i+3);
 
         /* Inf differences yield +Inf */
         if ((f16_is_inf(a0)||f16_is_inf(b0)) && !(f16_is_inf(a0)&&f16_is_inf(b0)&&f16_sign(a0)==f16_sign(b0))) return INFINITY;
@@ -397,7 +409,7 @@ float float16_distance_l1_cpu (const void *v1, const void *v2, int n) {
     }
 
     for (; i < n; ++i) {
-        uint16_t ai=a[i], bi=b[i];
+        uint16_t ai=load_u16_at(a, i), bi=load_u16_at(b, i);
         if ((f16_is_inf(ai)||f16_is_inf(bi)) && !(f16_is_inf(ai)&&f16_is_inf(bi)&&f16_sign(ai)==f16_sign(bi))) return INFINITY;
         if (f16_is_nan(ai) || f16_is_nan(bi)) continue;
         sum += fabs((double)float16_to_float32(ai) - (double)float16_to_float32(bi));
@@ -407,17 +419,17 @@ float float16_distance_l1_cpu (const void *v1, const void *v2, int n) {
 }
 
 float float16_distance_dot_cpu (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     double dot = 0.0;
     int i = 0;
 
     for (; i <= n - 4; i += 4) {
-        float x0 = float16_to_float32(a[i    ]), y0 = float16_to_float32(b[i    ]);
-        float x1 = float16_to_float32(a[i + 1]), y1 = float16_to_float32(b[i + 1]);
-        float x2 = float16_to_float32(a[i + 2]), y2 = float16_to_float32(b[i + 2]);
-        float x3 = float16_to_float32(a[i + 3]), y3 = float16_to_float32(b[i + 3]);
+        float x0 = float16_to_float32(load_u16_at(a, i    )), y0 = float16_to_float32(load_u16_at(b, i    ));
+        float x1 = float16_to_float32(load_u16_at(a, i + 1)), y1 = float16_to_float32(load_u16_at(b, i + 1));
+        float x2 = float16_to_float32(load_u16_at(a, i + 2)), y2 = float16_to_float32(load_u16_at(b, i + 2));
+        float x3 = float16_to_float32(load_u16_at(a, i + 3)), y3 = float16_to_float32(load_u16_at(b, i + 3));
 
         /* Skip NaN lanes */
         if (!isnan(x0) && !isnan(y0)) { double p = (double)x0 * (double)y0; if (isinf(p)) return (p>0)? -INFINITY : INFINITY; dot += p; }
@@ -427,8 +439,8 @@ float float16_distance_dot_cpu (const void *v1, const void *v2, int n) {
     }
 
     for (; i < n; ++i) {
-        float x = float16_to_float32(a[i]);
-        float y = float16_to_float32(b[i]);
+        float x = float16_to_float32(load_u16_at(a, i));
+        float y = float16_to_float32(load_u16_at(b, i));
         if (isnan(x) || isnan(y)) continue;
         double p = (double)x * (double)y;
         if (isinf(p)) return (p>0)? -INFINITY : INFINITY;
@@ -439,17 +451,17 @@ float float16_distance_dot_cpu (const void *v1, const void *v2, int n) {
 }
 
 float float16_distance_cosine_cpu (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     double dot = 0.0, nx = 0.0, ny = 0.0;
     int i = 0;
 
     for (; i <= n - 4; i += 4) {
-        float x0 = float16_to_float32(a[i    ]), y0 = float16_to_float32(b[i    ]);
-        float x1 = float16_to_float32(a[i + 1]), y1 = float16_to_float32(b[i + 1]);
-        float x2 = float16_to_float32(a[i + 2]), y2 = float16_to_float32(b[i + 2]);
-        float x3 = float16_to_float32(a[i + 3]), y3 = float16_to_float32(b[i + 3]);
+        float x0 = float16_to_float32(load_u16_at(a, i    )), y0 = float16_to_float32(load_u16_at(b, i    ));
+        float x1 = float16_to_float32(load_u16_at(a, i + 1)), y1 = float16_to_float32(load_u16_at(b, i + 1));
+        float x2 = float16_to_float32(load_u16_at(a, i + 2)), y2 = float16_to_float32(load_u16_at(b, i + 2));
+        float x3 = float16_to_float32(load_u16_at(a, i + 3)), y3 = float16_to_float32(load_u16_at(b, i + 3));
 
         if (!isnan(x0) && !isnan(y0)) { double xd=x0, yd=y0; if (isinf(xd)||isinf(yd)) return 1.0f; dot += xd*yd; nx += xd*xd; ny += yd*yd; }
         if (!isnan(x1) && !isnan(y1)) { double xd=x1, yd=y1; if (isinf(xd)||isinf(yd)) return 1.0f; dot += xd*yd; nx += xd*xd; ny += yd*yd; }
@@ -458,8 +470,8 @@ float float16_distance_cosine_cpu (const void *v1, const void *v2, int n) {
     }
 
     for (; i < n; ++i) {
-        float x = float16_to_float32(a[i]);
-        float y = float16_to_float32(b[i]);
+        float x = float16_to_float32(load_u16_at(a, i));
+        float y = float16_to_float32(load_u16_at(b, i));
         if (isnan(x) || isnan(y)) continue;
         if (isinf((double)x) || isinf((double)y)) return 1.0f;
         double xd=x, yd=y;

@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern distance_function_t dispatch_distance_table[VECTOR_DISTANCE_MAX][VECTOR_TYPE_MAX];
 extern const char *distance_backend_name;
@@ -68,35 +69,55 @@ static inline int32_t int32_sum_vector_i32m8 (vint32m8_t vec, size_t vl) {
     return __riscv_vmv_x_s_i32m1_i32(acc);
 }
 
+// Load n float32 lanes from a possibly unaligned buffer without invoking UB
+// or faulting on strict-alignment cores without Zicclsm.
+static inline vfloat32m8_t rvv_load_f32m8 (const uint8_t *src, size_t vl, bool aligned) {
+    if (aligned) return __riscv_vle32_v_f32m8((const float *)src, vl);
+    return __riscv_vreinterpret_v_u32m8_f32m8(
+        __riscv_vreinterpret_v_u8m8_u32m8(__riscv_vle8_v_u8m8(src, vl * sizeof(float))));
+}
+
+static inline vfloat32m4_t rvv_load_f32m4 (const uint8_t *src, size_t vl, bool aligned) {
+    if (aligned) return __riscv_vle32_v_f32m4((const float *)src, vl);
+    return __riscv_vreinterpret_v_u32m4_f32m4(
+        __riscv_vreinterpret_v_u8m4_u32m4(__riscv_vle8_v_u8m4(src, vl * sizeof(float))));
+}
+
+static inline uint16_t rvv_load_u16_unaligned (const uint8_t *src, size_t i) {
+    uint16_t h;
+    memcpy(&h, src + i * sizeof(h), sizeof(h));
+    return h;
+}
+
 // Scalar-load fp16 payloads, convert to fp32, and pack as an f32m2 vector.
-static inline vfloat32m2_t rvv_load_f16_as_f32m2 (const uint16_t *src, size_t n) {
+static inline vfloat32m2_t rvv_load_f16_as_f32m2 (const uint8_t *src, size_t n) {
     size_t vl = __riscv_vsetvl_e32m2(n);
     float lanes[vl];
-    for (size_t i = 0; i < vl; ++i) lanes[i] = float16_to_float32(src[i]);
+    for (size_t i = 0; i < vl; ++i) lanes[i] = float16_to_float32(rvv_load_u16_unaligned(src, i));
     return __riscv_vle32_v_f32m2(lanes, vl);
 }
 
 // Scalar-load bf16 payloads, convert to fp32, and pack as an f32m8 vector.
-static inline vfloat32m8_t rvv_load_bf16_as_f32m8 (const uint16_t *src, size_t n) {
+static inline vfloat32m8_t rvv_load_bf16_as_f32m8 (const uint8_t *src, size_t n) {
     size_t vl = __riscv_vsetvl_e32m8(n);
     float lanes[vl];
-    for (size_t i = 0; i < vl; ++i) lanes[i] = bfloat16_to_float32(src[i]);
+    for (size_t i = 0; i < vl; ++i) lanes[i] = bfloat16_to_float32(rvv_load_u16_unaligned(src, i));
     return __riscv_vle32_v_f32m8(lanes, vl);
 }
 
 // Scalar-load bf16 payloads, convert to fp32, and pack as an f32m4 vector.
-static inline vfloat32m4_t rvv_load_bf16_as_f32m4 (const uint16_t *src, size_t n) {
+static inline vfloat32m4_t rvv_load_bf16_as_f32m4 (const uint8_t *src, size_t n) {
     size_t vl = __riscv_vsetvl_e32m4(n);
     float lanes[vl];
-    for (size_t i = 0; i < vl; ++i) lanes[i] = bfloat16_to_float32(src[i]);
+    for (size_t i = 0; i < vl; ++i) lanes[i] = bfloat16_to_float32(rvv_load_u16_unaligned(src, i));
     return __riscv_vle32_v_f32m4(lanes, vl);
 }
 
 // Scalar-load bf16 payloads, convert to fp32, and pack as an f32m2 vector.
-static inline vfloat32m2_t rvv_load_bf16_as_f32m2 (const uint16_t *src, size_t n) {
+static inline vfloat32m2_t rvv_load_bf16_as_f32m2 (const uint8_t *src, size_t n) {
     size_t vl = __riscv_vsetvl_e32m2(n);
     float lanes[vl];
-    for (size_t i = 0; i < vl; ++i) lanes[i] = bfloat16_to_float32(src[i]);
+    for (size_t i = 0; i < vl; ++i) lanes[i] = bfloat16_to_float32(rvv_load_u16_unaligned(src, i));
     return __riscv_vle32_v_f32m2(lanes, vl);
 }
 
@@ -122,8 +143,10 @@ static inline vbool16_t rvv_both_not_nan_f64m4 (vfloat64m4_t va, vfloat64m4_t vb
 // MARK: - FLOAT32 -
 
 float float32_distance_l2_impl_rvv (const void *v1, const void *v2, int n, bool use_sqrt) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
+    const bool a_aligned = ((uintptr_t)a & (_Alignof(float) - 1)) == 0;
+    const bool b_aligned = ((uintptr_t)b & (_Alignof(float) - 1)) == 0;
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
@@ -135,16 +158,16 @@ float float32_distance_l2_impl_rvv (const void *v1, const void *v2, int n, bool 
         vl = __riscv_vsetvl_e32m8(i);
 
         // Load the vectors into the registers
-        vfloat32m8_t va = __riscv_vle32_v_f32m8(a, vl);
-        vfloat32m8_t vb = __riscv_vle32_v_f32m8(b, vl);
+        vfloat32m8_t va = rvv_load_f32m8(a, vl, a_aligned);
+        vfloat32m8_t vb = rvv_load_f32m8(b, vl, b_aligned);
 
         // L2 = (a[i] - b[i]) + acc
         vfloat32m8_t vdiff = __riscv_vfsub_vv_f32m8(va, vb, vl);
         vl2 = __riscv_vfmacc_vv_f32m8_tu(vl2, vdiff, vdiff, vl);
         
         // Advance the a and b pointers to the next offset
-        a = &a[vl];
-        b = &b[vl];
+        a += vl * sizeof(float);
+        b += vl * sizeof(float);
     }
 
     // Copy the accumulators back into a scalar register
@@ -161,8 +184,10 @@ float float32_distance_l2_squared_rvv (const void *v1, const void *v2, int n) {
 }
 
 float float32_distance_l1_rvv (const void *v1, const void *v2, int n) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
+    const bool a_aligned = ((uintptr_t)a & (_Alignof(float) - 1)) == 0;
+    const bool b_aligned = ((uintptr_t)b & (_Alignof(float) - 1)) == 0;
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
@@ -174,8 +199,8 @@ float float32_distance_l1_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e32m8(i);
 
         // Load the vectors into the registers
-        vfloat32m8_t va = __riscv_vle32_v_f32m8(a, vl);
-        vfloat32m8_t vb = __riscv_vle32_v_f32m8(b, vl);
+        vfloat32m8_t va = rvv_load_f32m8(a, vl, a_aligned);
+        vfloat32m8_t vb = rvv_load_f32m8(b, vl, b_aligned);
 
 
         // SAD = abs(a[i] - b[i]) + acc
@@ -184,8 +209,8 @@ float float32_distance_l1_rvv (const void *v1, const void *v2, int n) {
         vsad = __riscv_vfadd_vv_f32m8_tu(vsad, vsad, vabs, vl);
         
         // Advance the a and b pointers to the next offset
-        a = &a[vl];
-        b = &b[vl];
+        a += vl * sizeof(float);
+        b += vl * sizeof(float);
     }
 
     // Copy the accumulators back into a scalar register
@@ -193,8 +218,10 @@ float float32_distance_l1_rvv (const void *v1, const void *v2, int n) {
 }
 
 float float32_distance_dot_rvv (const void *v1, const void *v2, int n) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
+    const bool a_aligned = ((uintptr_t)a & (_Alignof(float) - 1)) == 0;
+    const bool b_aligned = ((uintptr_t)b & (_Alignof(float) - 1)) == 0;
 
     // We accumulate the results into a vector register
     size_t vl = __riscv_vsetvlmax_e32m8();
@@ -206,16 +233,16 @@ float float32_distance_dot_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e32m8(i);
 
         // Load the vectors into the registers
-        vfloat32m8_t va = __riscv_vle32_v_f32m8(a, vl);
-        vfloat32m8_t vb = __riscv_vle32_v_f32m8(b, vl);
+        vfloat32m8_t va = rvv_load_f32m8(a, vl, a_aligned);
+        vfloat32m8_t vb = rvv_load_f32m8(b, vl, b_aligned);
 
         // Compute the dot product for the entire register, and sum the
         // results into the accumuating register
         vdot = __riscv_vfmacc_vv_f32m8_tu(vdot, va, vb, vl);
         
         // Advance the a and b pointers to the next offset
-        a = &a[vl];
-        b = &b[vl];
+        a += vl * sizeof(float);
+        b += vl * sizeof(float);
     }
 
     // Copy the accumulators back into a scalar register
@@ -224,8 +251,10 @@ float float32_distance_dot_rvv (const void *v1, const void *v2, int n) {
 }
 
 float float32_distance_cosine_rvv (const void *v1, const void *v2, int n) {
-    const float *a = (const float *)v1;
-    const float *b = (const float *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
+    const bool a_aligned = ((uintptr_t)a & (_Alignof(float) - 1)) == 0;
+    const bool b_aligned = ((uintptr_t)b & (_Alignof(float) - 1)) == 0;
 
     // Use LMUL=4, we have 8 registers to work with.
     size_t vl = __riscv_vsetvlmax_e32m4();
@@ -241,8 +270,8 @@ float float32_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vl = __riscv_vsetvl_e32m4(i);
 
         // Load the vectors into the registers
-        vfloat32m4_t va = __riscv_vle32_v_f32m4(a, vl);
-        vfloat32m4_t vb = __riscv_vle32_v_f32m4(b, vl);
+        vfloat32m4_t va = rvv_load_f32m4(a, vl, a_aligned);
+        vfloat32m4_t vb = rvv_load_f32m4(b, vl, b_aligned);
 
         // Compute the dot product for the entire register
         vdot = __riscv_vfmacc_vv_f32m4_tu(vdot, va, vb, vl);
@@ -252,8 +281,8 @@ float float32_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vmagn_b = __riscv_vfmacc_vv_f32m4_tu(vmagn_b, vb, vb, vl);
 
         // Advance the a and b pointers to the next offset
-        a = &a[vl];
-        b = &b[vl];
+        a += vl * sizeof(float);
+        b += vl * sizeof(float);
     }
 
     // Now do a final reduction on the registers to sum the remaining elements
@@ -273,8 +302,8 @@ float float32_distance_cosine_rvv (const void *v1, const void *v2, int n) {
 // MARK: - FLOAT16 -
 
 static inline float float16_distance_l2_impl_rvv(const void *v1, const void *v2, int n, bool use_sqrt) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     size_t vl = __riscv_vsetvlmax_e64m4();
     vfloat64m4_t vsum = __riscv_vfmv_v_f_f64m4(0.0, vl);
@@ -298,8 +327,8 @@ static inline float float16_distance_l2_impl_rvv(const void *v1, const void *v2,
         vfloat64m4_t vdiff = __riscv_vfsub_vv_f64m4(va, vb, vl);
         vsum = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vsum, vdiff, vdiff, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
@@ -316,8 +345,8 @@ float float16_distance_l2_squared_rvv (const void *v1, const void *v2, int n) {
 }
 
 float float16_distance_l1_rvv (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     size_t vl = __riscv_vsetvlmax_e64m4();
     vfloat64m4_t vsum = __riscv_vfmv_v_f_f64m4(0.0, vl);
@@ -342,8 +371,8 @@ float float16_distance_l1_rvv (const void *v1, const void *v2, int n) {
         vfloat64m4_t vabs = __riscv_vfabs_v_f64m4(vdiff, vl);
         vsum = __riscv_vfadd_vv_f64m4_tumu(not_nan, vsum, vsum, vabs, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
@@ -351,8 +380,8 @@ float float16_distance_l1_rvv (const void *v1, const void *v2, int n) {
 }
 
 float float16_distance_dot_rvv (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     // Keep accumulation vectorized while preserving CPU NaN/Inf semantics.
     size_t vl = __riscv_vsetvlmax_e64m4();
@@ -389,8 +418,8 @@ float float16_distance_dot_rvv (const void *v1, const void *v2, int n) {
         // Accumulate only valid lanes; NaN lanes are skipped.
         vdot = __riscv_vfadd_vv_f64m4_tumu(not_nan, vdot, vdot, vprod, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
@@ -399,8 +428,8 @@ float float16_distance_dot_rvv (const void *v1, const void *v2, int n) {
 }
 
 float float16_distance_cosine_rvv (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     size_t vl = __riscv_vsetvlmax_e64m4();
     vfloat64m4_t vdot = __riscv_vfmv_v_f_f64m4(0.0, vl);
@@ -434,8 +463,8 @@ float float16_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vnx = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vnx, va, va, vl);
         vny = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vny, vb, vb, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
@@ -454,8 +483,8 @@ float float16_distance_cosine_rvv (const void *v1, const void *v2, int n) {
 // MARK: - BFLOAT16 -
 
 static inline float bfloat16_distance_l2_impl_rvv(const void *v1, const void *v2, int n, bool use_sqrt) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     size_t vl = __riscv_vsetvlmax_e64m4();
     vfloat64m4_t vsum = __riscv_vfmv_v_f_f64m4(0.0, vl);
@@ -481,8 +510,8 @@ static inline float bfloat16_distance_l2_impl_rvv(const void *v1, const void *v2
         vbool16_t not_nan = __riscv_vmfeq_vv_f64m4_b16(vdiff, vdiff, vl);
         vsum = __riscv_vfmacc_vv_f64m4_tumu(not_nan, vsum, vdiff, vdiff, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
@@ -499,8 +528,8 @@ float bfloat16_distance_l2_squared_rvv (const void *v1, const void *v2, int n) {
 }
 
 float bfloat16_distance_l1_rvv (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     size_t vl = __riscv_vsetvlmax_e32m8();
     vfloat32m8_t vsum = __riscv_vfmv_v_f_f32m8(0.0f, vl);
@@ -514,8 +543,8 @@ float bfloat16_distance_l1_rvv (const void *v1, const void *v2, int n) {
         vfloat32m8_t vabs = __riscv_vfabs_v_f32m8(vdiff, vl);
         vsum = __riscv_vfadd_vv_f32m8_tu(vsum, vsum, vabs, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
@@ -523,8 +552,8 @@ float bfloat16_distance_l1_rvv (const void *v1, const void *v2, int n) {
 }
 
 float bfloat16_distance_dot_rvv (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     size_t vl = __riscv_vsetvlmax_e32m8();
     vfloat32m8_t vdot = __riscv_vfmv_v_f_f32m8(0.0f, vl);
@@ -535,8 +564,8 @@ float bfloat16_distance_dot_rvv (const void *v1, const void *v2, int n) {
         vfloat32m8_t vb = rvv_load_bf16_as_f32m8(b, vl);
         vdot = __riscv_vfmacc_vv_f32m8_tu(vdot, va, vb, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
@@ -545,8 +574,8 @@ float bfloat16_distance_dot_rvv (const void *v1, const void *v2, int n) {
 }
 
 float bfloat16_distance_cosine_rvv (const void *v1, const void *v2, int n) {
-    const uint16_t *a = (const uint16_t *)v1;
-    const uint16_t *b = (const uint16_t *)v2;
+    const uint8_t *a = (const uint8_t *)v1;
+    const uint8_t *b = (const uint8_t *)v2;
 
     size_t vl = __riscv_vsetvlmax_e32m4();
     vfloat32m4_t vdot = __riscv_vfmv_v_f_f32m4(0.0f, vl);
@@ -562,8 +591,8 @@ float bfloat16_distance_cosine_rvv (const void *v1, const void *v2, int n) {
         vnx = __riscv_vfmacc_vv_f32m4_tu(vnx, va, va, vl);
         vny = __riscv_vfmacc_vv_f32m4_tu(vny, vb, vb, vl);
 
-        a += vl;
-        b += vl;
+        a += vl * sizeof(uint16_t);
+        b += vl * sizeof(uint16_t);
         i -= vl;
     }
 
