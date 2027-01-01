@@ -73,7 +73,7 @@ Future<File> _prepareAssetFile({
     return file;
   }
 
-  final outputName = 'vector_ios_sim_$thinArch.dylib';
+  final outputName = 'vector_ios_sim.dylib';
   final outputFile = File.fromUri(input.outputDirectory.resolve(outputName));
   await outputFile.parent.create(recursive: true);
 
