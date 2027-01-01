@@ -323,6 +323,72 @@ WHERE documents.category = 'science'
 LIMIT 10;
 ```
 
+```sql
+-- Top-k among some rows: the 10 nearest of the rows the subquery lists
+SELECT rowid, distance
+FROM vector_full_scan('documents', 'embedding', vector_as_f32('[0.1, 0.2, 0.3]'), 10)
+WHERE candidate IN (SELECT rowid FROM documents WHERE category = 'science');
+```
+
+### Scoring only some rows: `candidate`
+
+Both scans have a hidden column `candidate`. `WHERE candidate IN (...)` scores only the
+rowids the list names, and `k` then counts among them: the query above returns the 10
+nearest science documents, however far the nearest of them are from the other rows. A
+`WHERE` on the rowid works differently with `k`: it filters the `k` rows already chosen,
+so it can return fewer, often none. Without `k` the two give the same rows.
+
+> **For the `k` nearest rows of a list, use `candidate IN (...)`.** A join on `candidate`
+> also runs, but as one search per joined row, so `k` does not limit the total. With four
+> ids in `pick` and `k` = 2:
+>
+> ```sql
+> -- One search over the whole list: returns the 2 nearest
+> SELECT rowid, distance
+> FROM vector_full_scan('documents', 'embedding', ?1, 2)
+> WHERE candidate IN (SELECT x FROM pick);
+>
+> -- One search per row of pick: returns all 4 rows, not sorted by distance
+> SELECT f.rowid, f.distance
+> FROM pick JOIN vector_full_scan('documents', 'embedding', ?1, 2) AS f ON f.candidate = pick.x;
+> ```
+>
+> To give the same rows, the join needs its own `ORDER BY f.distance LIMIT 2`, and no id
+> twice in `pick`: the list counts a repeated id once, the join returns it each time.
+
+* Only the listed rows are read. A short list is read row by row through the primary key;
+  a quantized scan reads only the chunks whose rowid range holds a listed rowid, and a
+  preloaded index is searched rather than walked when the list is short.
+* `candidate` reads as the row's rowid and is declared `INTEGER`, so the list compares as
+  it would with the rowid: repeats count once, `NULL` matches nothing, `'3'` and `3.0`
+  match row 3, and a listed row whose vector is `NULL` is not returned. An empty list
+  returns no rows.
+* With `k`, the scan takes `candidate IN (...)` as one list and `candidate = ...` as a list
+  of one, whether the value is a constant, a bound parameter or an expression. SQLite
+  turns `candidate IN (?)` into `candidate = ?`, so a list built with one placeholder per
+  value works at any length. This needs SQLite 3.38.0 or later at run time; on an older
+  SQLite any `candidate` constraint with `k` is an error.
+* A row value, `(candidate, y) IN (...)`, is handed over one value at a time, as a join is.
+  When the scan has to run first, as on the left of a `CROSS JOIN`, the other table's
+  values cannot reach it, and the join keeps only those of the top k rows that match.
+* With `k`, any other constraint SQLite hands to the scan is an error rather than a filter
+  applied after the top k: a range, `!=`, `IS`, `IS NULL`, `LIKE`, two conditions on
+  `candidate` together, and an `IN` list after 32 other constraints, which SQLite can no
+  longer hand over whole. SQLite turns `candidate = 1 OR candidate = 2` into an `IN` list,
+  but some versions then also hand over each value alone, which is an error: write
+  `candidate IN (1, 2)`.
+* Some conditions never reach the scan: `NOT IN`, `NOT (candidate = ...)`, a condition
+  inside an `OR` (`candidate IN (10, 20) OR candidate = 5`), and a condition on an
+  expression of the column (`+candidate`, `candidate + 0`). SQLite applies them to the
+  rows the scan returns, so with `k` they filter the top k and fewer than k rows can come
+  back. Put the condition into the list instead:
+  `candidate IN (SELECT rowid FROM documents WHERE rowid NOT IN (1, 2))`, or
+  `candidate IN (10, 20, 5)`.
+* Without `k`, SQLite applies whatever constraint the scan does not take, with the same
+  rows.
+* In streaming mode `rowid IN (...)` is taken as a list the same way, since the rows do not
+  change; `rowid = ...` from a join is never taken.
+
 ---
 
 ## ⚡ `vector_quantize_scan(table, column, vector [, k])`
@@ -367,3 +433,5 @@ LIMIT 10;
 * In **top-k mode** (with `k`), results are sorted by distance. The query planner knows the output is pre-sorted, so no additional `ORDER BY` is needed.
 * In **streaming mode** (without `k`), rows are returned in scan order. Use `ORDER BY distance` and `LIMIT` as needed.
 * Streaming mode is ideal for combining vector similarity with additional SQL-level filters or progressive result consumption.
+* `WHERE candidate IN (...)` scores only the listed rows and makes `k` count among them;
+  see [Scoring only some rows](#scoring-only-some-rows-candidate).
