@@ -3439,9 +3439,10 @@ static int vCursorFilterCommon (sqlite3_vtab_cursor *cur, int idxNum, const char
 static int vFullScanConnect (sqlite3 *db, void *pAux, int argc, const char *const *argv, sqlite3_vtab **ppVtab, char **pzErr) {
     // https://www.sqlite.org/vtab.html#table_valued_functions
     // candidate: only the rowids listed in "candidate IN (...)" are scored (see
-    // xBestIndex). It reads as the row's rowid and is declared INTEGER, so a constraint
-    // SQLite applies itself compares and matches as the same one on rowid would.
-    int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(tbl hidden, vector hidden, k hidden, memidx hidden, id, distance, candidate INTEGER hidden);");
+    // xBestIndex). id and candidate both read as the row's rowid and are declared INTEGER,
+    // so a constraint SQLite applies itself compares and matches as the same one on rowid
+    // would.
+    int rc = sqlite3_declare_vtab(db, "CREATE TABLE x(tbl hidden, vector hidden, k hidden, memidx hidden, id INTEGER, distance, candidate INTEGER hidden);");
     if (rc != SQLITE_OK) return rc;
     
     vFullScan *vtab = (vFullScan *)sqlite3_malloc(sizeof(vFullScan));

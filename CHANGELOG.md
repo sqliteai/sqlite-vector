@@ -20,7 +20,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   then counts among them. A `WHERE` on the rowid still filters the `k` rows already chosen.
   Only the listed rows are read, so on 1,000,000 rows of 384 dimensions a list of 1% takes
   the exact `FLOAT32` scan from 731 to 11 ms. With `k` this needs SQLite 3.38.0 or later at
-  run time. No existing query changes, and no index needs rebuilding.
+  run time. Existing queries give the same rows, except those that compare `id` with text
+  (see Fixed), and no index needs rebuilding.
+
+### Fixed
+
+- **`id`, in both scans, is declared `INTEGER`, so comparing it with text gives the rows
+  `rowid` and an `INTEGER PRIMARY KEY` give.** It had no declared type, and SQLite sorts a
+  number before any text: `id = '3'` and `id IN ('3', '4')` found nothing, and `id != '3'`
+  and `id < '5'` found every row.
 
 ## [1.2.1] - 2026-12-31
 
