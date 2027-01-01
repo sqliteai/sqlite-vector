@@ -338,6 +338,24 @@ nearest science documents, however far the nearest of them are from the other ro
 `WHERE` on the rowid works differently with `k`: it filters the `k` rows already chosen,
 so it can return fewer, often none. Without `k` the two give the same rows.
 
+> **For the `k` nearest rows of a list, use `candidate IN (...)`.** A join on `candidate`
+> also runs, but as one search per joined row, so `k` does not limit the total. With four
+> ids in `pick` and `k` = 2:
+>
+> ```sql
+> -- One search over the whole list: returns the 2 nearest
+> SELECT rowid, distance
+> FROM vector_full_scan('documents', 'embedding', ?1, 2)
+> WHERE candidate IN (SELECT x FROM pick);
+>
+> -- One search per row of pick: returns all 4 rows, not sorted by distance
+> SELECT f.rowid, f.distance
+> FROM pick JOIN vector_full_scan('documents', 'embedding', ?1, 2) AS f ON f.candidate = pick.x;
+> ```
+>
+> To give the same rows, the join needs its own `ORDER BY f.distance LIMIT 2`, and no id
+> twice in `pick`: the list counts a repeated id once, the join returns it each time.
+
 * Only the listed rows are read. A short list is read row by row through the primary key;
   a quantized scan reads only the chunks whose rowid range holds a listed rowid, and a
   preloaded index is searched rather than walked when the list is short.
@@ -350,14 +368,9 @@ so it can return fewer, often none. Without `k` the two give the same rows.
   turns `candidate IN (?)` into `candidate = ?`, so a list built with one placeholder per
   value works at any length. This needs SQLite 3.38.0 or later at run time; on an older
   SQLite any `candidate` constraint with `k` is an error.
-* In a join, `candidate = other.x` gives the scan one value for each row of `other`, and
-  each value is scored alone: every joined row that has a vector comes back with its
-  distance, and `k` does not count across them. Add `ORDER BY distance LIMIT 10` for the
-  10 nearest of them, or write `candidate IN (SELECT x FROM other)`, which scores them in
-  one pass. A row value, `(candidate, y) IN (...)`, is handed over one value at a time in
-  the same way. When the scan has to run first, as on the left of a `CROSS JOIN`, the
-  other table's values cannot reach it, and the join keeps only those of the top k rows
-  that match.
+* A row value, `(candidate, y) IN (...)`, is handed over one value at a time, as a join is.
+  When the scan has to run first, as on the left of a `CROSS JOIN`, the other table's
+  values cannot reach it, and the join keeps only those of the top k rows that match.
 * With `k`, any other constraint SQLite hands to the scan is an error rather than a filter
   applied after the top k: a range, `!=`, `IS`, `IS NULL`, `LIKE`, two conditions on
   `candidate` together, and an `IN` list after 32 other constraints, which SQLite can no
